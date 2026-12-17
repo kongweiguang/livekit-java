@@ -683,6 +683,43 @@ class RoomParticipantsAndTracksTest {
     }
 
     @Test
+    void publishDataCallerTimeoutAndExternalFailureKeepNativeBufferUntilCallback() throws Exception {
+        connectMinimal();
+        CompletableFuture<Void> timed =
+                room.localParticipant().publishData(new byte[] {1, 2});
+        PublishDataRequest timedRequest =
+                lastRequest(FfiRequest.MessageCase.PUBLISH_DATA).getPublishData();
+        FakeNativeBuffer timedBuffer = fake.lastBuffer();
+
+        timed.orTimeout(10, TimeUnit.MILLISECONDS);
+        awaitCondition("caller future times out", timed::isCompletedExceptionally);
+        assertThat(timedBuffer.isClosed()).isFalse();
+        assertThat(fake.openBufferCount()).isEqualTo(1);
+        assertThat(fake.memoryAt(timedBuffer.address())).containsExactly(1, 2);
+
+        fake.emit(publishDataCallback(timedRequest.getRequestAsyncId(), null));
+        assertThat(timedBuffer.awaitClosed(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(timedBuffer.closeCount()).isEqualTo(1);
+        assertThat(fake.openBufferCount()).isZero();
+
+        CompletableFuture<Void> externallyCompleted =
+                room.localParticipant().publishData(new byte[] {3, 4, 5});
+        PublishDataRequest externalRequest =
+                lastRequest(FfiRequest.MessageCase.PUBLISH_DATA).getPublishData();
+        FakeNativeBuffer externalBuffer = fake.lastBuffer();
+        assertThat(externallyCompleted.completeExceptionally(
+                new IllegalStateException("caller completed"))).isTrue();
+        assertThat(externalBuffer.isClosed()).isFalse();
+        assertThat(fake.openBufferCount()).isEqualTo(1);
+
+        fake.emit(publishDataCallback(externalRequest.getRequestAsyncId(), null));
+        assertThat(externalBuffer.awaitClosed(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(externalBuffer.closeCount()).isEqualTo(1);
+        awaitCondition("pending operation removed",
+                () -> runtime.pendingOperationCount() == 0);
+    }
+
+    @Test
     void dataPacketReceivedCopiesBytesAndAlwaysDropsOwnedHandle() throws Exception {
         connectWithRemoteParticipant();
         BlockingQueue<DataPacket> packets = new LinkedBlockingQueue<>();

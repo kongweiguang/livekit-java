@@ -56,6 +56,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
@@ -167,7 +168,9 @@ class VideoStreamTest {
                 .isEqualTo(io.github.kongweiguang.livekit.rtc.internal.proto.VideoBufferType.RGBA);
         assertThat(newStreamRequest.getNormalizeStride()).isTrue();
         assertThat(newStreamRequest.hasQueueSizeFrames()).isTrue();
-        assertThat(newStreamRequest.getQueueSizeFrames()).isZero();
+        assertThat(newStreamRequest.getQueueSizeFrames())
+                .isEqualTo(VideoStream.Options.DEFAULT_CAPACITY)
+                .isPositive();
 
         stream.close();
         stream.close();
@@ -310,6 +313,144 @@ class VideoStreamTest {
     }
 
     @Test
+    void frameMetadataIsPreservedOnVideoFrameEvent() throws Exception {
+        long trackHandle = 6105L;
+        long streamHandle = 7135L;
+        long frameHandle = 8135L;
+        long address = 0x235000L;
+        fake.trackHandle(trackHandle);
+        fake.trackHandle(streamHandle);
+        fake.trackHandle(frameHandle);
+        fake.preloadMemory(address, new byte[] {1, 2, 3, 4});
+        LocalVideoTrack track = standaloneTrack(trackHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
+        fake.requestHandler = request -> request.getMessageCase()
+                == FfiRequest.MessageCase.NEW_VIDEO_STREAM
+                        ? newStreamResponse(streamHandle)
+                        : FfiResponse.getDefaultInstance();
+
+        VideoStream stream = VideoStream.fromTrack(track);
+        cleanup.add(stream);
+        FfiEvent event = FfiEvent.newBuilder()
+                .setVideoStreamEvent(VideoStreamEvent.newBuilder()
+                        .setStreamHandle(streamHandle)
+                        .setFrameReceived(VideoFrameReceived.newBuilder()
+                                .setBuffer(OwnedVideoBuffer.newBuilder()
+                                        .setHandle(FfiOwnedHandle.newBuilder()
+                                                .setId(frameHandle))
+                                        .setInfo(VideoBufferInfo.newBuilder()
+                                                .setType(io.github.kongweiguang.livekit.rtc
+                                                        .internal.proto.VideoBufferType.RGBA)
+                                                .setWidth(1)
+                                                .setHeight(1)
+                                                .setDataPtr(address)
+                                                .setStride(4)
+                                                .buildPartial())
+                                        .buildPartial())
+                                .setTimestampUs(777L)
+                                .setRotation(io.github.kongweiguang.livekit.rtc.internal.proto
+                                        .VideoRotation.VIDEO_ROTATION_90)
+                                .setMetadata(io.github.kongweiguang.livekit.rtc.internal.proto
+                                        .FrameMetadata.newBuilder()
+                                        .setUserTimestamp(999L)
+                                        .setFrameId(42)
+                                        .setUserData(com.google.protobuf.ByteString
+                                                .copyFrom(new byte[] {7, 8}))
+                                        .buildPartial())
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial();
+        fake.emit(event);
+
+        Optional<VideoFrameEvent> received = stream.nextFrame(Duration.ofSeconds(1));
+        assertThat(received).isPresent();
+        FrameMetadata metadata = received.get().metadata();
+        assertThat(metadata).isNotNull();
+        assertThat(metadata.userTimestamp()).isEqualTo(999L);
+        assertThat(metadata.frameId()).isEqualTo(42);
+        assertThat(metadata.userData()).containsExactly(7, 8);
+        assertThat(received.get().timestampUs()).isEqualTo(777L);
+        assertThat(received.get().rotation()).isEqualTo(VideoRotation.ROTATION_90);
+        // Backward-compatible 3-arg constructor leaves metadata null.
+        VideoFrameEvent legacy = new VideoFrameEvent(
+                received.get().frame(), 1L, VideoRotation.ROTATION_0);
+        assertThat(legacy.metadata()).isNull();
+    }
+
+    @Test
+    void pushOnlyFloodKeepsLaneBoundedDropsAllHandlesAndDeliversEos() throws Exception {
+        long trackHandle = 6110L;
+        long streamHandle = 7136L;
+        fake.trackHandle(trackHandle);
+        fake.trackHandle(streamHandle);
+        LocalVideoTrack track = standaloneTrack(trackHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
+        fake.requestHandler = request -> request.getMessageCase()
+                == FfiRequest.MessageCase.NEW_VIDEO_STREAM
+                        ? newStreamResponse(streamHandle)
+                        : FfiResponse.getDefaultInstance();
+
+        int capacity = 4;
+        VideoStream stream = VideoStream.fromTrack(
+                track, VideoStream.Options.builder().capacity(capacity).build());
+        cleanup.add(stream);
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        AtomicInteger pushed = new AtomicInteger();
+        stream.onFrame(event -> {
+            if (pushed.incrementAndGet() == 1) {
+                firstEntered.countDown();
+                try {
+                    if (!releaseFirst.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("push listener release timed out");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+
+        int frameCount = 500;
+        long baseHandle = 86_000L;
+        long baseAddress = 0x310000L;
+        for (int i = 0; i < frameCount; i++) {
+            long handle = baseHandle + i;
+            long address = baseAddress + i * 16L;
+            fake.trackHandle(handle);
+            fake.preloadMemory(address, new byte[] {(byte) i, 0, 0, (byte) 255});
+        }
+        fake.emit(frameEvent(streamHandle, baseHandle, baseAddress, 1, 1,
+                0L, VideoRotation.ROTATION_0));
+        assertThat(firstEntered.await(5, TimeUnit.SECONDS)).isTrue();
+        for (int i = 1; i < frameCount; i++) {
+            fake.emit(frameEvent(streamHandle, baseHandle + i, baseAddress + i * 16L, 1, 1,
+                    i * 1_000L, VideoRotation.ROTATION_0));
+        }
+        awaitCondition("bounded lane evicts flooded frames", () -> {
+            long live = fake.liveHandles.stream()
+                    .filter(id -> id >= baseHandle && id < baseHandle + frameCount)
+                    .count();
+            return live <= capacity;
+        });
+        releaseFirst.countDown();
+        fake.emit(eosEvent(streamHandle));
+        awaitCondition("EOS delivered after saturated flood", stream::isEnded);
+        awaitCondition("all flooded frame handles dropped", () -> {
+            for (int i = 0; i < frameCount; i++) {
+                if (countDrops(baseHandle + i) != 1) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        for (int i = 0; i < frameCount; i++) {
+            assertThat(fake.liveHandles).doesNotContain(baseHandle + i);
+        }
+        assertThat(stream.nextFrame(Duration.ofMillis(20))).isEmpty();
+        assertThat(pushed.get()).isLessThanOrEqualTo(frameCount);
+    }
+
+    @Test
     void fromParticipantSendsFormatAndOptionsAndSupportsIterable() throws Exception {
         long participantHandle = 6201L;
         long streamHandle = 7140L;
@@ -367,7 +508,7 @@ class VideoStreamTest {
         assertThat(participantRequest.getFormat())
                 .isEqualTo(io.github.kongweiguang.livekit.rtc.internal.proto.VideoBufferType.I420);
         assertThat(participantRequest.getNormalizeStride()).isTrue();
-        assertThat(participantRequest.getQueueSizeFrames()).isZero();
+        assertThat(participantRequest.getQueueSizeFrames()).isEqualTo(4);
 
         long frameHandle1 = 8141L;
         long frameHandle2 = 8142L;
@@ -465,7 +606,9 @@ class VideoStreamTest {
     void optionsValidateAndDefaults() {
         VideoStream.Options defaults = VideoStream.Options.defaults();
         assertThat(defaults.format()).isNull();
-        assertThat(defaults.capacity()).isZero();
+        assertThat(defaults.capacity()).isEqualTo(30).isPositive();
+        assertThat(VideoStream.Options.builder().capacity(0).build().capacity())
+                .isEqualTo(VideoStream.Options.DEFAULT_CAPACITY);
 
         VideoStream.Options custom = VideoStream.Options.builder()
                 .format(VideoBufferType.BGRA)

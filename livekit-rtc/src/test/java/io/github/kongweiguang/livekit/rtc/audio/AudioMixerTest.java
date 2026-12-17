@@ -141,6 +141,80 @@ class AudioMixerTest {
     }
 
     @Test
+    void concurrentRemoveAndCloseDuringMixRoundNeverCorruptsPendingBuffers() throws Exception {
+        AudioMixer mixer = new AudioMixer(48_000, 1, 8_192, 50, 100);
+        List<Iterable<AudioFrame>> sources = new ArrayList<>();
+        for (int s = 0; s < 12; s++) {
+            int seed = s + 1;
+            sources.add(() -> new java.util.Iterator<>() {
+                private int produced;
+
+                @Override
+                public boolean hasNext() {
+                    return produced < 20_000;
+                }
+
+                @Override
+                public AudioFrame next() {
+                    produced++;
+                    short[] samples = new short[1_024];
+                    for (int i = 0; i < samples.length; i++) {
+                        samples[i] = (short) ((seed + produced + i) & 0x7fff);
+                    }
+                    return AudioFrame.fromPcm16(samples, 48_000, 1);
+                }
+            });
+        }
+        try {
+            for (Iterable<AudioFrame> source : sources) {
+                mixer.addStream(source);
+            }
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            java.util.concurrent.atomic.AtomicBoolean stop =
+                    new java.util.concurrent.atomic.AtomicBoolean();
+            Thread consumer = new Thread(() -> {
+                try {
+                    while (!stop.get()) {
+                        Optional<AudioFrame> frame = mixer.nextFrame();
+                        if (frame.isEmpty()) {
+                            return;
+                        }
+                    }
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }, "mixer-stress-consumer");
+            Thread mutator = new Thread(() -> {
+                try {
+                    int index = 0;
+                    while (!stop.get()) {
+                        Iterable<AudioFrame> source = sources.get(index++ % sources.size());
+                        mixer.removeStream(source);
+                        mixer.addStream(source);
+                    }
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }, "mixer-stress-mutator");
+            consumer.start();
+            mutator.start();
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(700);
+            while (System.nanoTime() < deadline && failure.get() == null) {
+                Thread.sleep(10);
+            }
+            stop.set(true);
+            mutator.join(5_000);
+            mixer.close();
+            consumer.join(5_000);
+            assertThat(mutator.isAlive()).isFalse();
+            assertThat(consumer.isAlive()).isFalse();
+            assertThat(failure.get()).isNull();
+        } finally {
+            mixer.close();
+        }
+    }
+
+    @Test
     void emptyMixerAfterEndInputEndsImmediately() {
         AudioMixer mixer = new AudioMixer(48_000, 1);
         try {

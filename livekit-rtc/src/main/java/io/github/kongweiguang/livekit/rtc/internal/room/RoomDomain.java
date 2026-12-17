@@ -1480,6 +1480,11 @@ public final class RoomDomain implements RoomEventSink {
         BufferGuard guard = new BufferGuard(buffer);
         long address = buffer.address();
         int length = buffer.length();
+        // Private native-completion future. Only the actual native callback,
+        // submission rejection, or terminal runtime failure completes it and
+        // releases the buffer; the returned caller future is an independent
+        // shielded copy whose cancellation/timeout cannot free native memory.
+        CompletableFuture<Void> completion = new CompletableFuture<>();
         CompletableFuture<Void> caller = new CompletableFuture<>();
         try {
             DomainInternals.withLocalParticipantHandle(local, localHandle -> {
@@ -1502,7 +1507,7 @@ public final class RoomDomain implements RoomEventSink {
                         FfiEvent.MessageCase.PUBLISH_DATA,
                         response -> response.getPublishData().getAsyncId(),
                         (event, error) -> completePublishData(
-                                caller, generation, guard, event, error));
+                                completion, generation, guard, event, error));
                 return null;
             });
         } catch (Throwable t) {
@@ -1510,11 +1515,21 @@ public final class RoomDomain implements RoomEventSink {
             return CompletableFuture.failedFuture(new LiveKitException(
                     "Failed to publish data: " + messageOf(t), t));
         }
+        completion.whenComplete((ignored, error) -> {
+            if (caller.isDone()) {
+                return;
+            }
+            if (error != null) {
+                state.completeOffLaneExceptionally(caller, unwrap(error));
+            } else {
+                state.completeOffLane(caller, null);
+            }
+        });
         return caller;
     }
 
     private void completePublishData(
-            CompletableFuture<Void> caller,
+            CompletableFuture<Void> completion,
             long generation,
             BufferGuard guard,
             FfiEvent event,
@@ -1538,17 +1553,15 @@ public final class RoomDomain implements RoomEventSink {
                 failure = new LiveKitException("Failed to publish data: missing callback");
             }
         } finally {
-            // Close before completing the caller future so observers of the
-            // completed future always see the native buffer released.
+            // Close before completing the private completion future so
+            // observers of the caller copy always see the native buffer
+            // released.
             guard.close();
         }
-        if (caller.isCancelled()) {
-            return;
-        }
         if (failure != null) {
-            state.completeOffLaneExceptionally(caller, failure);
+            state.completeOffLaneExceptionally(completion, failure);
         } else {
-            state.completeOffLane(caller, null);
+            state.completeOffLane(completion, null);
         }
     }
 

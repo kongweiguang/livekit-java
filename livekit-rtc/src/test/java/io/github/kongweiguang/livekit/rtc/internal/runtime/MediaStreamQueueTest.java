@@ -36,18 +36,34 @@ class MediaStreamQueueTest {
     }
 
     @Test
-    void capacityZeroIsUnbounded() {
+    void capacityZeroUsesFiniteDefaultAndStaysBounded() {
         List<Integer> evicted = new CopyOnWriteArrayList<>();
         MediaStreamQueue<Integer> queue = new MediaStreamQueue<>(0, evicted::add);
+        assertThat(queue.capacity()).isEqualTo(MediaStreamQueue.DEFAULT_CAPACITY);
 
-        for (int i = 0; i < 1_000; i++) {
+        for (int i = 0; i < 500; i++) {
             assertThat(queue.offer(i)).isTrue();
         }
-        assertThat(queue.size()).isEqualTo(1_000);
-        assertThat(evicted).isEmpty();
-        for (int i = 0; i < 1_000; i++) {
-            assertThat(queue.poll()).isEqualTo(i);
+        assertThat(queue.size()).isEqualTo(MediaStreamQueue.DEFAULT_CAPACITY);
+        assertThat(evicted).hasSize(500 - MediaStreamQueue.DEFAULT_CAPACITY);
+        assertThat(evicted.get(0)).isZero();
+        assertThat(queue.poll()).isEqualTo(500 - MediaStreamQueue.DEFAULT_CAPACITY);
+    }
+
+    @Test
+    void pushOnlyModeDeliversWithoutRetainingItems() {
+        List<Integer> pushed = new CopyOnWriteArrayList<>();
+        MediaStreamQueue<Integer> queue = new MediaStreamQueue<>(3);
+        queue.setPushListener(pushed::add);
+        queue.setRetainItems(false);
+
+        for (int i = 0; i < 500; i++) {
+            assertThat(queue.offer(i)).isTrue();
         }
+        assertThat(pushed).hasSize(500);
+        assertThat(queue.size()).isZero();
+        assertThat(queue.poll()).isNull();
+        assertThat(queue.retainsItems()).isFalse();
     }
 
     @Test

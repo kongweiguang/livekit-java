@@ -68,6 +68,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
@@ -168,7 +169,9 @@ class AudioStreamTest {
         assertThat(request.getSampleRate()).isEqualTo(48_000);
         assertThat(request.getNumChannels()).isEqualTo(1);
         assertThat(request.hasQueueSizeFrames()).isTrue();
-        assertThat(request.getQueueSizeFrames()).isZero();
+        assertThat(request.getQueueSizeFrames())
+                .isEqualTo(AudioStream.Options.DEFAULT_CAPACITY)
+                .isPositive();
 
         stream.close();
         stream.close();
@@ -305,6 +308,81 @@ class AudioStreamTest {
     }
 
     @Test
+    void pushOnlyFloodKeepsLaneBoundedDropsAllHandlesAndDeliversEos() throws Exception {
+        long trackHandle = 6010L;
+        long streamHandle = 7035L;
+        fake.trackHandle(trackHandle);
+        fake.trackHandle(streamHandle);
+        LocalAudioTrack track = standaloneTrack(trackHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
+        fake.requestHandler = request -> request.getMessageCase()
+                == FfiRequest.MessageCase.NEW_AUDIO_STREAM
+                        ? newStreamResponse(streamHandle)
+                        : FfiResponse.getDefaultInstance();
+
+        int capacity = 4;
+        AudioStream stream = AudioStream.fromTrack(
+                track, AudioStream.Options.builder().capacity(capacity).build());
+        cleanup.add(stream);
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        AtomicInteger pushed = new AtomicInteger();
+        stream.onFrame(event -> {
+            if (pushed.incrementAndGet() == 1) {
+                firstEntered.countDown();
+                try {
+                    if (!releaseFirst.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("push listener release timed out");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+
+        int frameCount = 500;
+        long baseHandle = 85_000L;
+        long baseAddress = 0x300000L;
+        for (int i = 0; i < frameCount; i++) {
+            long handle = baseHandle + i;
+            long address = baseAddress + i * 16L;
+            fake.trackHandle(handle);
+            fake.preloadMemory(address,
+                    AudioFrame.fromPcm16(new short[] {(short) i}, 48_000, 1).pcmBytes());
+        }
+        // Emit the first frame and wait until the listener blocks the lane.
+        fake.emit(frameEvent(streamHandle, baseHandle, baseAddress, 48_000, 1, 1));
+        assertThat(firstEntered.await(5, TimeUnit.SECONDS)).isTrue();
+        for (int i = 1; i < frameCount; i++) {
+            fake.emit(frameEvent(
+                    streamHandle, baseHandle + i, baseAddress + i * 16L, 48_000, 1, 1));
+        }
+        awaitCondition("bounded lane evicts flooded frames", () -> {
+            long live = fake.liveHandles.stream()
+                    .filter(id -> id >= baseHandle && id < baseHandle + frameCount)
+                    .count();
+            return live <= capacity;
+        });
+        releaseFirst.countDown();
+        fake.emit(eosEvent(streamHandle));
+        awaitCondition("EOS delivered after saturated flood", stream::isEnded);
+        awaitCondition("all flooded frame handles dropped", () -> {
+            for (int i = 0; i < frameCount; i++) {
+                if (countDrops(baseHandle + i) != 1) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        for (int i = 0; i < frameCount; i++) {
+            assertThat(fake.liveHandles).doesNotContain(baseHandle + i);
+        }
+        // Push-only mode did not retain frames in the pull ring.
+        assertThat(stream.nextFrame(Duration.ofMillis(20))).isEmpty();
+        assertThat(pushed.get()).isLessThanOrEqualTo(frameCount);
+    }
+
+    @Test
     void fromParticipantSendsOptionsNoiseCancellationJsonAndSupportsIterable() throws Exception {
         long participantHandle = 6101L;
         long streamHandle = 7040L;
@@ -364,7 +442,7 @@ class AudioStreamTest {
         assertThat(request.getSampleRate()).isEqualTo(24_000);
         assertThat(request.getNumChannels()).isEqualTo(2);
         assertThat(request.getFrameSizeMs()).isEqualTo(20);
-        assertThat(request.getQueueSizeFrames()).isZero();
+        assertThat(request.getQueueSizeFrames()).isEqualTo(4);
         assertThat(request.getAudioFilterModuleId()).isEqualTo("rnnoise");
         assertThat(request.getAudioFilterOptions())
                 .contains("\"level\":2")
@@ -523,7 +601,9 @@ class AudioStreamTest {
         AudioStream.Options defaults = AudioStream.Options.defaults();
         assertThat(defaults.sampleRate()).isEqualTo(48_000);
         assertThat(defaults.numChannels()).isEqualTo(1);
-        assertThat(defaults.capacity()).isZero();
+        assertThat(defaults.capacity()).isEqualTo(100).isPositive();
+        assertThat(AudioStream.Options.builder().capacity(0).build().capacity())
+                .isEqualTo(AudioStream.Options.DEFAULT_CAPACITY);
         assertThat(defaults.frameSizeMs()).isNull();
         assertThat(defaults.noiseCancellation()).isNull();
 

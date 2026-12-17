@@ -41,6 +41,16 @@ import org.slf4j.LoggerFactory;
  * {@code LIVEKIT_URL}, {@code LIVEKIT_API_KEY} and {@code LIVEKIT_API_SECRET}.
  * Run two instances in the same room (different {@code --identity}) to hear /
  * record the other endpoint's 440 Hz tone.
+ *
+ * <p>Two-process / self-loop invocation examples:
+ * <pre>{@code
+ * # Terminal 1 (self-loop room with two participants in one room):
+ * java -cp <classpath> io.github.kongweiguang.livekit.rtc.examples.AudioEchoDemo \
+ *   --room echo-demo --identity alice --duration 10 --output alice.wav
+ * # Terminal 2:
+ * java -cp <classpath> io.github.kongweiguang.livekit.rtc.examples.AudioEchoDemo \
+ *   --room echo-demo --identity bob --duration 10 --output bob.wav
+ * }</pre>
  */
 public final class AudioEchoDemo {
 
@@ -86,6 +96,7 @@ public final class AudioEchoDemo {
         AtomicBoolean capturingRemote = new AtomicBoolean();
         AtomicReference<AudioStream> remoteStream = new AtomicReference<>();
         AtomicReference<Thread> collectorThread = new AtomicReference<>();
+        AtomicReference<Throwable> workerFailure = new AtomicReference<>();
 
         room.addListener(new io.github.kongweiguang.livekit.rtc.RoomListener() {
             @Override
@@ -100,14 +111,25 @@ public final class AudioEchoDemo {
                 if (!capturingRemote.compareAndSet(false, true)) {
                     return;
                 }
-                AudioStream stream = AudioStream.fromTrack(
-                        audioTrack,
-                        AudioStream.Options.builder()
-                                .sampleRate(SAMPLE_RATE)
-                                .numChannels(NUM_CHANNELS)
-                                .build());
+                AudioStream stream;
+                try {
+                    stream = AudioStream.fromTrack(
+                            audioTrack,
+                            AudioStream.Options.builder()
+                                    .sampleRate(SAMPLE_RATE)
+                                    .numChannels(NUM_CHANNELS)
+                                    .build());
+                } catch (Throwable t) {
+                    // Reset the guard so a later subscription can retry, and
+                    // surface the subscriber failure to main().
+                    capturingRemote.set(false);
+                    workerFailure.compareAndSet(null, t);
+                    LOGGER.warn("Failed to open remote audio stream", t);
+                    return;
+                }
                 remoteStream.set(stream);
-                Thread thread = new Thread(() -> collectRemote(stream, receivedFrames, running),
+                Thread thread = new Thread(
+                        () -> collectRemote(stream, receivedFrames, running, workerFailure),
                         "audio-echo-collector");
                 thread.setDaemon(true);
                 collectorThread.set(thread);
@@ -128,7 +150,7 @@ public final class AudioEchoDemo {
                     options.identity(), options.room());
 
             Thread publisher = new Thread(
-                    () -> publishTone(source, options.durationSeconds(), running),
+                    () -> publishTone(source, options.durationSeconds(), running, workerFailure),
                     "audio-echo-publisher");
             publisher.setDaemon(true);
             publisher.start();
@@ -148,10 +170,16 @@ public final class AudioEchoDemo {
                 stream.close();
             }
             Thread collector = collectorThread.get();
-            if (collector != null) {
-                collector.join(3_000);
+            if (collector != null && !collector.join(java.time.Duration.ofSeconds(3))) {
+                throw new IllegalStateException("Remote audio collector did not stop in time");
             }
-            publisher.join(3_000);
+            if (!publisher.join(java.time.Duration.ofSeconds(3))) {
+                throw new IllegalStateException("Audio publisher did not stop in time");
+            }
+            Throwable failure = workerFailure.get();
+            if (failure != null) {
+                throw new IllegalStateException("Audio echo worker failed", failure);
+            }
 
             if (receivedFrames.isEmpty()) {
                 LOGGER.warn("No remote audio frames were received; no WAV written");
@@ -183,50 +211,54 @@ public final class AudioEchoDemo {
         }
     }
 
-    private static void publishTone(AudioSource source, double durationSeconds, AtomicBoolean running) {
-        long totalFrames = Math.max(1, (long) Math.ceil(
-                durationSeconds * SAMPLE_RATE / (double) FRAME_SAMPLES));
-        long startNanos = System.nanoTime();
-        long sampleIndex = 0;
-        for (long frameIndex = 0; frameIndex < totalFrames && running.get(); frameIndex++) {
-            short[] samples = new short[FRAME_SAMPLES];
-            for (int i = 0; i < FRAME_SAMPLES; i++) {
-                double t = (sampleIndex + i) / (double) SAMPLE_RATE;
-                double value = AMPLITUDE * Math.sin(2.0 * Math.PI * TONE_HZ * t);
-                samples[i] = (short) Math.round(value * Short.MAX_VALUE);
-            }
-            sampleIndex += FRAME_SAMPLES;
-            AudioFrame frame = AudioFrame.fromPcm16(samples, SAMPLE_RATE, NUM_CHANNELS);
-            try {
+    private static void publishTone(
+            AudioSource source,
+            double durationSeconds,
+            AtomicBoolean running,
+            AtomicReference<Throwable> workerFailure) {
+        try {
+            long totalFrames = Math.max(1, (long) Math.ceil(
+                    durationSeconds * SAMPLE_RATE / (double) FRAME_SAMPLES));
+            long startNanos = System.nanoTime();
+            long sampleIndex = 0;
+            for (long frameIndex = 0; frameIndex < totalFrames && running.get(); frameIndex++) {
+                short[] samples = new short[FRAME_SAMPLES];
+                for (int i = 0; i < FRAME_SAMPLES; i++) {
+                    double t = (sampleIndex + i) / (double) SAMPLE_RATE;
+                    double value = AMPLITUDE * Math.sin(2.0 * Math.PI * TONE_HZ * t);
+                    samples[i] = (short) Math.round(value * Short.MAX_VALUE);
+                }
+                sampleIndex += FRAME_SAMPLES;
+                AudioFrame frame = AudioFrame.fromPcm16(samples, SAMPLE_RATE, NUM_CHANNELS);
                 CompletableFuture<Void> captured = source.captureFrame(frame);
                 captured.get(5, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                LOGGER.warn("Failed to capture audio frame", e);
-                break;
+                long nextFrameNanos = startNanos + (frameIndex + 1) * 20_000_000L;
+                long waitNanos = nextFrameNanos - System.nanoTime();
+                if (waitNanos > 0) {
+                    LockSupport.parkNanos(waitNanos);
+                }
             }
-            long nextFrameNanos = startNanos + (frameIndex + 1) * 20_000_000L;
-            long waitNanos = nextFrameNanos - System.nanoTime();
-            if (waitNanos > 0) {
-                LockSupport.parkNanos(waitNanos);
-            }
-        }
-        try {
             source.waitForPlayout().get(2, TimeUnit.SECONDS);
-        } catch (Exception e) {
-            LOGGER.debug("Playout wait ended: {}", e.getMessage());
+        } catch (Throwable t) {
+            workerFailure.compareAndSet(null, t);
+            LOGGER.warn("Audio publisher failed", t);
         }
     }
 
     private static void collectRemote(
-            AudioStream stream, List<AudioFrame> receivedFrames, AtomicBoolean running) {
+            AudioStream stream,
+            List<AudioFrame> receivedFrames,
+            AtomicBoolean running,
+            AtomicReference<Throwable> workerFailure) {
         try {
             while (running.get() && !stream.isEnded()) {
                 Optional<AudioFrameEvent> event = stream.pollFrame(java.time.Duration.ofMillis(100));
                 event.ifPresent(e -> receivedFrames.add(e.frame()));
             }
-        } catch (Exception e) {
+        } catch (Throwable t) {
+            workerFailure.compareAndSet(null, t);
             if (running.get()) {
-                LOGGER.warn("Remote audio collection stopped: {}", e.getMessage());
+                LOGGER.warn("Remote audio collection stopped", t);
             }
         } finally {
             try {
@@ -250,6 +282,10 @@ public final class AudioEchoDemo {
                   --duration <seconds>      Run duration (default: 5)
                   --output <path>           WAV output path (default: audio-echo-<identity>.wav)
                   --help                    Show this help
+
+                Two-process / self-loop example:
+                  Terminal 1: AudioEchoDemo --room echo-demo --identity alice --duration 10 --output alice.wav
+                  Terminal 2: AudioEchoDemo --room echo-demo --identity bob --duration 10 --output bob.wav
                 """);
     }
 

@@ -24,6 +24,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,7 +59,11 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
     private final Object pumpLock = new Object();
     private final CopyOnWriteArrayList<Consumer<DataTrackFrame>> frameListeners =
             new CopyOnWriteArrayList<>();
-    private boolean readOutstanding;
+    private final Object pushModeLock = new Object();
+    private final AtomicBoolean pullUsed = new AtomicBoolean();
+    private int pendingReads;
+    private boolean pumpScheduled;
+    private boolean pumpRunning;
     private volatile AutoCloseable roomResourceRegistration;
 
     private DataTrackStream(
@@ -101,7 +106,9 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
                         return response.getSubscribeDataTrack().getStream().getHandle().getId();
                     },
                     handler::onEvent,
-                    handler::onTerminalFailure));
+                    handler::onTerminalFailure,
+                    effective.capacity(),
+                    handler::onEvicted));
         } catch (RuntimeException | Error e) {
             throw e;
         }
@@ -127,7 +134,11 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
         if (queue.isTerminal()) {
             stream.terminateFromTerminalQueue();
         } else {
-            stream.requestNextFrame();
+            int earlyEvictions = handler.takeEarlyEvictedFrames();
+            if (earlyEvictions > 0) {
+                stream.replenishReadDemand(earlyEvictions);
+            }
+            stream.requestInitialFrame();
         }
         return stream;
     }
@@ -151,6 +162,7 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
 
     /** Blocks until the next frame arrives or the stream ends. */
     public Optional<DataTrackFrame> nextFrame() {
+        markPullUsed();
         try {
             return Optional.ofNullable(queue.take());
         } catch (InterruptedException e) {
@@ -176,6 +188,7 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
         if (timeout.isNegative()) {
             throw new IllegalArgumentException("timeout must not be negative");
         }
+        markPullUsed();
         try {
             return Optional.ofNullable(queue.poll(timeout));
         } catch (InterruptedException e) {
@@ -238,8 +251,23 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
     /** Registers a callback invoked for each frame received on this stream. */
     public void onFrame(Consumer<DataTrackFrame> listener) {
         Objects.requireNonNull(listener, "listener");
-        if (!isEnded()) {
+        if (isEnded()) {
+            return;
+        }
+        synchronized (pushModeLock) {
             frameListeners.add(listener);
+            if (!pullUsed.get()) {
+                // Push-only consumers must not accumulate frames in the pull ring.
+                queue.setRetainItems(false);
+            }
+        }
+    }
+
+    private void markPullUsed() {
+        synchronized (pushModeLock) {
+            if (pullUsed.compareAndSet(false, true)) {
+                queue.setRetainItems(true);
+            }
         }
     }
 
@@ -280,11 +308,114 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
         }
         DataTrackFrame decoded = toFrame(frame);
         boolean accepted = queue.offer(decoded);
-        synchronized (pumpLock) {
-            readOutstanding = false;
-        }
         if (accepted && !closed.get() && !queue.isTerminal()) {
-            requestNextFrame();
+            replenishReadDemand(1);
+        }
+    }
+
+    /**
+     * Replenishes one native read credit for a frame evicted before the lane
+     * handler ran. This callback may execute on the control dispatcher, so it
+     * only records demand and schedules the actual READ request elsewhere.
+     */
+    private void handleEvicted(FfiEvent event) {
+        if (closed.get() || queue.isTerminal() || event == null
+                || !event.hasDataTrackStreamEvent()) {
+            return;
+        }
+        if (event.getDataTrackStreamEvent().getDetailCase()
+                == DataTrackStreamEvent.DetailCase.FRAME_RECEIVED) {
+            replenishReadDemand(1);
+        }
+    }
+
+    /** Adds read credits and ensures a single serialized pump task drains them. */
+    private void replenishReadDemand(int count) {
+        if (count <= 0) {
+            return;
+        }
+        boolean schedule = false;
+        synchronized (pumpLock) {
+            if (closed.get() || queue.isTerminal()) {
+                return;
+            }
+            pendingReads = Math.addExact(pendingReads, count);
+            if (!pumpScheduled && !pumpRunning) {
+                pumpScheduled = true;
+                schedule = true;
+            }
+        }
+        if (schedule) {
+            runtime.runOnApplicationExecutor(this::runScheduledPump);
+        }
+    }
+
+    /**
+     * Sends the subscription's initial READ synchronously when no pump is
+     * already active, preserving the subscribe-then-demand contract.
+     */
+    private void requestInitialFrame() {
+        boolean drainInline = false;
+        synchronized (pumpLock) {
+            if (closed.get() || queue.isTerminal()) {
+                return;
+            }
+            pendingReads = Math.addExact(pendingReads, 1);
+            if (!pumpRunning) {
+                pumpRunning = true;
+                pumpScheduled = false;
+                drainInline = true;
+            }
+        }
+        if (drainInline) {
+            drainReadDemand();
+        }
+    }
+
+    private void runScheduledPump() {
+        boolean run = false;
+        synchronized (pumpLock) {
+            pumpScheduled = false;
+            if (!pumpRunning) {
+                pumpRunning = true;
+                run = true;
+            }
+        }
+        if (run) {
+            drainReadDemand();
+        }
+    }
+
+    /**
+     * Serializes READ issuance off the control thread and never loses an
+     * eviction replenishment when lane handlers race with overflow callbacks.
+     */
+    private void drainReadDemand() {
+        try {
+            while (true) {
+                synchronized (pumpLock) {
+                    if (closed.get() || queue.isTerminal() || pendingReads <= 0) {
+                        return;
+                    }
+                    pendingReads--;
+                }
+                if (!sendReadRequest()) {
+                    return;
+                }
+            }
+        } finally {
+            boolean reschedule = false;
+            synchronized (pumpLock) {
+                pumpRunning = false;
+                if (!closed.get() && !queue.isTerminal()
+                        && pendingReads > 0 && !pumpScheduled) {
+                    pumpScheduled = true;
+                    reschedule = true;
+                }
+            }
+            if (reschedule) {
+                runtime.runOnApplicationExecutor(this::runScheduledPump);
+            }
         }
     }
 
@@ -293,7 +424,7 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
             return;
         }
         synchronized (pumpLock) {
-            readOutstanding = false;
+            pendingReads = 0;
         }
         applyEos(eos, queue);
         releaseResources();
@@ -304,7 +435,7 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
             return;
         }
         synchronized (pumpLock) {
-            readOutstanding = false;
+            pendingReads = 0;
         }
         releaseResources();
     }
@@ -314,19 +445,13 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
             return;
         }
         synchronized (pumpLock) {
-            readOutstanding = false;
+            pendingReads = 0;
         }
         queue.fail(error);
         releaseResources();
     }
 
-    private void requestNextFrame() {
-        synchronized (pumpLock) {
-            if (closed.get() || queue.isTerminal() || readOutstanding) {
-                return;
-            }
-            readOutstanding = true;
-        }
+    private boolean sendReadRequest() {
         FfiResponse response;
         try {
             response = handle.withBorrow(streamHandle -> runtime.sendRequest(
@@ -340,19 +465,21 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
                 terminateWithError(new SubscribeDataTrackException(
                         0, "Failed to read data track stream: " + t.getMessage(), t));
             }
-            return;
+            return false;
         }
         if (response == null || !response.hasDataTrackStreamRead()) {
             if (!closed.get()) {
                 terminateWithError(new SubscribeDataTrackException(
                         0, "DataTrackStreamReadResponse was missing from FFI response"));
             }
-            return;
+            return false;
         }
         DataTrackStreamReadResponse read = response.getDataTrackStreamRead();
         if (read.hasEosEvent()) {
             handleEos(read.getEosEvent());
+            return false;
         }
+        return !closed.get() && !queue.isTerminal();
     }
 
     private static DataTrackFrame toFrame(
@@ -405,7 +532,7 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
             return;
         }
         synchronized (pumpLock) {
-            readOutstanding = false;
+            pendingReads = 0;
         }
         queue.complete();
         releaseResources();
@@ -418,6 +545,7 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
     private static final class StreamHandler {
 
         private final MediaStreamQueue<DataTrackFrame> queue;
+        private final AtomicInteger earlyEvictedFrames = new AtomicInteger();
         private volatile DataTrackStream stream;
 
         private StreamHandler(MediaStreamQueue<DataTrackFrame> queue) {
@@ -426,6 +554,23 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
 
         private void bind(DataTrackStream stream) {
             this.stream = stream;
+        }
+
+        private void onEvicted(FfiEvent event) {
+            DataTrackStream current = stream;
+            if (current != null) {
+                current.handleEvicted(event);
+                return;
+            }
+            if (event != null && event.hasDataTrackStreamEvent()
+                    && event.getDataTrackStreamEvent().getDetailCase()
+                            == DataTrackStreamEvent.DetailCase.FRAME_RECEIVED) {
+                earlyEvictedFrames.incrementAndGet();
+            }
+        }
+
+        private int takeEarlyEvictedFrames() {
+            return earlyEvictedFrames.getAndSet(0);
         }
 
         private void onEvent(FfiEvent event) {
@@ -469,6 +614,9 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
     /** Immutable options for subscribing to a remote data track. */
     public static final class Options {
 
+        /** Default finite Java pull-queue and native lane bound. */
+        public static final int DEFAULT_CAPACITY = 64;
+
         private static final Options DEFAULTS = builder().build();
 
         private final Integer bufferSize;
@@ -476,7 +624,8 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
 
         private Options(Builder builder) {
             this.bufferSize = builder.bufferSize;
-            this.capacity = builder.capacity;
+            // Zero is treated as the finite default rather than unbounded.
+            this.capacity = builder.capacity == 0 ? DEFAULT_CAPACITY : builder.capacity;
         }
 
         public static Options defaults() {
@@ -492,7 +641,7 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
             return bufferSize;
         }
 
-        /** Java-side bounded queue capacity; {@code 0} means unbounded. */
+        /** Finite Java-side queue and media-lane bound (always positive). */
         public int capacity() {
             return capacity;
         }
@@ -500,7 +649,7 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
         public static final class Builder {
 
             private Integer bufferSize;
-            private int capacity;
+            private int capacity = DEFAULT_CAPACITY;
 
             private Builder() {
             }

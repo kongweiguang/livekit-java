@@ -49,7 +49,9 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -363,6 +365,144 @@ class DataTrackTest {
         assertThat(pushed.get(0)).containsExactly(42);
         stream5.close();
         assertThat(fake.liveHandles).doesNotContain(handle5);
+    }
+
+    @Test
+    void pushOnlyFloodKeepsRetentionBoundedAndDeliversEos() throws Exception {
+        room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
+        long trackHandle = 5425L;
+        fake.trackHandle(trackHandle);
+        RemoteDataTrack track = new RemoteDataTrack(
+                room, trackHandle, new DataTrackInfo("sid-push", "push", false), "remote");
+        int capacity = 4;
+        DataTrackStream stream = track.subscribe(
+                DataTrackStream.Options.builder().capacity(capacity).build());
+        long streamHandle = streamHandleForLatestSubscribe();
+
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        AtomicInteger pushed = new AtomicInteger();
+        stream.onFrame(frame -> {
+            if (pushed.incrementAndGet() == 1) {
+                firstEntered.countDown();
+                try {
+                    if (!releaseFirst.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("listener release timed out");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+
+        fake.emit(frameEvent(streamHandle, new byte[] {0}, null));
+        assertThat(firstEntered.await(5, TimeUnit.SECONDS)).isTrue();
+        for (int i = 1; i < 500; i++) {
+            fake.emit(frameEvent(streamHandle, new byte[] {(byte) i}, null));
+        }
+        // Let the control dispatcher fill and evict the bounded lane while
+        // the push listener is still blocked.
+        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
+        releaseFirst.countDown();
+        fake.emit(FfiEvent.newBuilder()
+                .setDataTrackStreamEvent(DataTrackStreamEvent.newBuilder()
+                        .setStreamHandle(streamHandle)
+                        .setEos(DataTrackStreamEOS.getDefaultInstance())
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("push stream eos delivered after flood",
+                () -> stream.isEnded() && !fake.liveHandles.contains(streamHandle));
+        assertThat(pushed.get()).isPositive().isLessThanOrEqualTo(capacity + 1);
+        // Push-only retention never accumulates the flood in the pull queue.
+        assertThat(stream.pollFrame(Duration.ofMillis(20))).isEmpty();
+        stream.close();
+    }
+
+    @Test
+    void laneEvictionReplenishesReadDemandOffControlThreadWithoutStall() throws Exception {
+        room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
+        long trackHandle = 5424L;
+        fake.trackHandle(trackHandle);
+        RemoteDataTrack track = new RemoteDataTrack(
+                room, trackHandle, new DataTrackInfo("sid-lane-evict", "evict", false), "remote");
+        List<String> readThreads = new CopyOnWriteArrayList<>();
+        fake.requestHook = request -> {
+            if (request.getMessageCase() == FfiRequest.MessageCase.DATA_TRACK_STREAM_READ) {
+                readThreads.add(Thread.currentThread().getName());
+            }
+        };
+
+        long streamHandle = nextStreamHandle;
+        DataTrackStream stream = track.subscribe(
+                DataTrackStream.Options.builder().capacity(2).build());
+        int readsBefore = fake.requestCount(FfiRequest.MessageCase.DATA_TRACK_STREAM_READ);
+
+        CountDownLatch workerBlocked = new CountDownLatch(1);
+        CountDownLatch releaseWorker = new CountDownLatch(1);
+        stream.onFrame(frame -> {
+            if (frame.payload().length == 1 && frame.payload()[0] == 0) {
+                workerBlocked.countDown();
+                try {
+                    if (!releaseWorker.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("lane worker release timed out");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+
+        // Park the lane worker on a setup frame before the burst enters the lane.
+        fake.emit(frameEvent(streamHandle, new byte[] {0}, null));
+        assertThat(workerBlocked.await(5, TimeUnit.SECONDS)).isTrue();
+
+        fake.emit(frameEvent(streamHandle, new byte[] {10}, null));
+        fake.emit(frameEvent(streamHandle, new byte[] {20}, null));
+        fake.emit(frameEvent(streamHandle, new byte[] {30}, null));
+
+        // Capacity 2 overflow definitely evicts 10 in the lane while the worker
+        // is still parked; the eviction must replenish read demand off-control.
+        Phase5TestSupport.awaitCondition("evicted frame read demand replenished",
+                () -> fake.requestCount(FfiRequest.MessageCase.DATA_TRACK_STREAM_READ)
+                        >= readsBefore + 1);
+        assertThat(fake.requestCount(FfiRequest.MessageCase.DATA_TRACK_STREAM_READ))
+                .isEqualTo(readsBefore + 1);
+
+        // Switch to pull retention before releasing the worker so the latest
+        // frames 20 and 30 are retained for nextFrame while setup frame 0 is
+        // not. pollFrame(Duration.ZERO) also marks pull mode in use.
+        assertThat(stream.pollFrame(Duration.ZERO)).isEmpty();
+        releaseWorker.countDown();
+
+        Phase5TestSupport.awaitCondition("all frame read demand replenished",
+                () -> fake.requestCount(FfiRequest.MessageCase.DATA_TRACK_STREAM_READ)
+                        >= readsBefore + 4);
+        assertThat(stream.nextFrame(Duration.ofSeconds(5)).orElseThrow().payload())
+                .containsExactly(20);
+        assertThat(stream.nextFrame(Duration.ofSeconds(5)).orElseThrow().payload())
+                .containsExactly(30);
+        assertThat(readThreads).noneMatch(name -> name.contains("livekit-ffi-control"));
+
+        stream.close();
+        assertThat(fake.liveHandles).doesNotContain(streamHandle);
+        assertThat(fake.dropsFor(streamHandle)).isEqualTo(1);
+        assertThat(fake.unexpectedDrops).isEmpty();
+    }
+
+    @Test
+    void optionsUseFiniteDefaultCapacity() {
+        assertThat(DataTrackStream.Options.defaults().capacity())
+                .isEqualTo(DataTrackStream.Options.DEFAULT_CAPACITY)
+                .isPositive();
+        assertThat(DataTrackStream.Options.builder().capacity(0).build().capacity())
+                .isEqualTo(DataTrackStream.Options.DEFAULT_CAPACITY);
+        assertThat(DataTrackStream.Options.builder().capacity(12).build().capacity())
+                .isEqualTo(12);
+    }
+
+    private long streamHandleForLatestSubscribe() {
+        // DataTrackTest allocates stream handles from nextStreamHandle in respond().
+        return nextStreamHandle - 100L;
     }
 
     @Test

@@ -11,6 +11,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
@@ -36,6 +38,12 @@ public final class AVSynchronizer implements AutoCloseable {
     private static final Logger LOGGER = LoggerFactory.getLogger(AVSynchronizer.class);
     private static final int DEFAULT_VIDEO_QUEUE_SIZE_MS = 100;
     private static final double DEFAULT_MAX_DELAY_TOLERANCE_MS = 300.0;
+    private static final ExecutorService DRAIN_COMPLETION_EXECUTOR =
+            Executors.newCachedThreadPool(runnable -> {
+                Thread thread = new Thread(runnable, "livekit-av-sync-drain");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     /** Clock/wait seam for deterministic pacing tests. */
     interface Pacer {
@@ -202,17 +210,19 @@ public final class AVSynchronizer implements AutoCloseable {
         } catch (RuntimeException e) {
             audioFailure = e;
         }
+        List<CompletableFuture<Void>> waiters = List.of();
         lock.lock();
         try {
             generation++;
             videoQueue.clear();
             notFull.signalAll();
             if (!processing) {
-                completeDrainWaitersLocked();
+                waiters = takeDrainWaitersLocked();
             }
         } finally {
             lock.unlock();
         }
+        completeDrainWaitersAsync(waiters);
         if (audioFailure != null) {
             throw audioFailure;
         }
@@ -262,6 +272,7 @@ public final class AVSynchronizer implements AutoCloseable {
     /** Idempotently stops the pacing worker and wakes pending playout waiters. */
     @Override
     public void close() {
+        List<CompletableFuture<Void>> waiters = List.of();
         lock.lock();
         try {
             if (closed) {
@@ -269,12 +280,13 @@ public final class AVSynchronizer implements AutoCloseable {
             }
             closed = true;
             videoQueue.clear();
-            completeDrainWaitersLocked();
+            waiters = takeDrainWaitersLocked();
             notEmpty.signalAll();
             notFull.signalAll();
         } finally {
             lock.unlock();
         }
+        completeDrainWaitersAsync(waiters);
         worker.interrupt();
         if (worker != Thread.currentThread()) {
             try {
@@ -346,15 +358,17 @@ public final class AVSynchronizer implements AutoCloseable {
                     LOGGER.warn("AVSynchronizer failed to capture video frame", t);
                 }
             } finally {
+                List<CompletableFuture<Void>> waiters = List.of();
                 lock.lock();
                 try {
                     processing = false;
                     if (closed || videoQueue.isEmpty()) {
-                        completeDrainWaitersLocked();
+                        waiters = takeDrainWaitersLocked();
                     }
                 } finally {
                     lock.unlock();
                 }
+                completeDrainWaitersAsync(waiters);
             }
             if (closed) {
                 lock.lock();
@@ -430,13 +444,35 @@ public final class AVSynchronizer implements AutoCloseable {
         }
     }
 
-    private void completeDrainWaitersLocked() {
+    /** Snapshot and clear drain waiters; callers must invoke off lock. */
+    private List<CompletableFuture<Void>> takeDrainWaitersLocked() {
         if (drainWaiters.isEmpty()) {
+            return List.of();
+        }
+        List<CompletableFuture<Void>> snapshot = new ArrayList<>(drainWaiters);
+        drainWaiters.clear();
+        return snapshot;
+    }
+
+    /**
+     * Completes snapshotted drain futures on a separate executor so inline
+     * user continuations can re-enter the synchronizer without deadlock or
+     * running on the pacing worker thread.
+     */
+    private static void completeDrainWaitersAsync(List<CompletableFuture<Void>> waiters) {
+        if (waiters == null || waiters.isEmpty()) {
             return;
         }
-        for (CompletableFuture<Void> waiter : drainWaiters) {
-            waiter.complete(null);
+        try {
+            DRAIN_COMPLETION_EXECUTOR.execute(() -> {
+                for (CompletableFuture<Void> waiter : waiters) {
+                    waiter.complete(null);
+                }
+            });
+        } catch (Throwable rejected) {
+            for (CompletableFuture<Void> waiter : waiters) {
+                waiter.complete(null);
+            }
         }
-        drainWaiters.clear();
     }
 }

@@ -120,6 +120,9 @@ public final class FfiRuntime {
     private final Object serialExecutorLock = new Object();
     private final Set<SerialExecutor> serialExecutors =
             Collections.newSetFromMap(new WeakHashMap<>());
+    /** Tracks bounded media lanes that must drain before native dispose. */
+    private final Set<BoundedMediaLane> mediaLanes =
+            Collections.newSetFromMap(new WeakHashMap<>());
     /**
      * Serializes media-stream registration against event routing so early
      * events emitted while a stream is still being opened are either staged
@@ -776,9 +779,23 @@ public final class FfiRuntime {
             long streamHandle,
             Consumer<FfiEvent> handler,
             Consumer<Throwable> onTerminalFailure) {
+        return registerMediaStream(
+                streamHandle, handler, onTerminalFailure, MediaStreamQueue.DEFAULT_CAPACITY);
+    }
+
+    /**
+     * Registers a bounded ordered media-stream handler with an explicit
+     * pre-processing lane capacity.
+     */
+    public AutoCloseable registerMediaStream(
+            long streamHandle,
+            Consumer<FfiEvent> handler,
+            Consumer<Throwable> onTerminalFailure,
+            int laneCapacity) {
         Objects.requireNonNull(handler, "handler");
         ensureRunningForRegistration();
-        return installMediaRegistration(streamHandle, handler, onTerminalFailure);
+        return installMediaRegistration(
+                streamHandle, handler, onTerminalFailure, laneCapacity, null);
     }
 
     /**
@@ -802,6 +819,40 @@ public final class FfiRuntime {
             Function<FfiResponse, Long> handleExtractor,
             Consumer<FfiEvent> handler,
             Consumer<Throwable> onTerminalFailure) {
+        return openMediaStream(
+                createRequest, handleExtractor, handler, onTerminalFailure,
+                MediaStreamQueue.DEFAULT_CAPACITY);
+    }
+
+    /** Opens a media stream with an explicit bounded pre-processing lane capacity. */
+    public OpenedMediaStream openMediaStream(
+            FfiRequest createRequest,
+            Function<FfiResponse, Long> handleExtractor,
+            Consumer<FfiEvent> handler,
+            Consumer<Throwable> onTerminalFailure,
+            int laneCapacity) {
+        return openMediaStream(
+                createRequest,
+                handleExtractor,
+                handler,
+                onTerminalFailure,
+                laneCapacity,
+                null);
+    }
+
+    /**
+     * Opens a media stream with a bounded pre-processing lane and an optional
+     * overflow-eviction callback. The callback runs on the event producer
+     * thread after handles are dropped and must be non-blocking (it must not
+     * call {@code transport.request(...)} synchronously).
+     */
+    public OpenedMediaStream openMediaStream(
+            FfiRequest createRequest,
+            Function<FfiResponse, Long> handleExtractor,
+            Consumer<FfiEvent> handler,
+            Consumer<Throwable> onTerminalFailure,
+            int laneCapacity,
+            Consumer<FfiEvent> onEvict) {
         Objects.requireNonNull(createRequest, "createRequest");
         Objects.requireNonNull(handleExtractor, "handleExtractor");
         Objects.requireNonNull(handler, "handler");
@@ -815,8 +866,8 @@ public final class FfiRuntime {
                         "Media stream creation response did not include a valid handle");
             }
             long handleId = extracted;
-            AutoCloseable registration =
-                    installMediaRegistration(handleId, handler, onTerminalFailure);
+            AutoCloseable registration = installMediaRegistration(
+                    handleId, handler, onTerminalFailure, laneCapacity, onEvict);
             return new OpenedMediaStream(handleId, registration);
         } finally {
             endMediaStreamOpen();
@@ -876,13 +927,26 @@ public final class FfiRuntime {
     private AutoCloseable installMediaRegistration(
             long streamHandle,
             Consumer<FfiEvent> handler,
-            Consumer<Throwable> onTerminalFailure) {
-        MediaRegistration registration =
-                new MediaRegistration(handler, onTerminalFailure, newSerialExecutor());
+            Consumer<Throwable> onTerminalFailure,
+            int laneCapacity,
+            Consumer<FfiEvent> onEvict) {
+        int effectiveCapacity = laneCapacity <= 0
+                ? MediaStreamQueue.DEFAULT_CAPACITY : laneCapacity;
+        MediaRegistration registration = new MediaRegistration(
+                handler,
+                onTerminalFailure,
+                effectiveCapacity,
+                this::runOnApplicationExecutor,
+                transport,
+                onEvict);
+        synchronized (serialExecutorLock) {
+            mediaLanes.add(registration.lane());
+        }
         synchronized (mediaStreamLock) {
             MediaRegistration previous =
                     mediaRegistrations.putIfAbsent(streamHandle, registration);
             if (previous != null) {
+                registration.close();
                 throw new IllegalStateException(
                         "Media stream handler already registered for handle " + streamHandle);
             }
@@ -899,6 +963,7 @@ public final class FfiRuntime {
                 synchronized (mediaStreamLock) {
                     mediaRegistrations.remove(streamHandle, registration);
                 }
+                registration.close();
             }
         };
     }
@@ -1210,18 +1275,26 @@ public final class FfiRuntime {
 
     private void awaitActiveTasksDrained() {
         while (true) {
-            List<SerialExecutor> snapshot;
+            List<SerialExecutor> executorSnapshot;
+            List<BoundedMediaLane> laneSnapshot;
             synchronized (serialExecutorLock) {
-                snapshot = new ArrayList<>(serialExecutors);
+                executorSnapshot = new ArrayList<>(serialExecutors);
+                laneSnapshot = new ArrayList<>(mediaLanes);
             }
             boolean waited = false;
-            for (SerialExecutor executor : snapshot) {
+            for (SerialExecutor executor : executorSnapshot) {
                 if (!executor.isIdle()) {
                     executor.awaitIdle();
                     waited = true;
                 }
             }
-            boolean allIdle = allSerialExecutorsIdle();
+            for (BoundedMediaLane lane : laneSnapshot) {
+                if (!lane.isIdle()) {
+                    lane.awaitIdle();
+                    waited = true;
+                }
+            }
+            boolean allIdle = allActiveTasksIdle();
             if (allIdle) {
                 if (!waited) {
                     return;
@@ -1229,7 +1302,7 @@ public final class FfiRuntime {
                 // One stabilization pass catches callbacks that enqueued follow-up
                 // work while the previous pass was finishing.
                 Thread.yield();
-                if (allSerialExecutorsIdle()) {
+                if (allActiveTasksIdle()) {
                     return;
                 }
             } else {
@@ -1238,10 +1311,15 @@ public final class FfiRuntime {
         }
     }
 
-    private boolean allSerialExecutorsIdle() {
+    private boolean allActiveTasksIdle() {
         synchronized (serialExecutorLock) {
             for (SerialExecutor executor : serialExecutors) {
                 if (!executor.isIdle()) {
+                    return false;
+                }
+            }
+            for (BoundedMediaLane lane : mediaLanes) {
+                if (!lane.isIdle()) {
                     return false;
                 }
             }
@@ -1433,40 +1511,33 @@ public final class FfiRuntime {
 
     private static final class MediaRegistration {
 
-        private final Consumer<FfiEvent> handler;
-        private final Consumer<Throwable> onTerminalFailure;
-        private final SerialExecutor serialExecutor;
+        private final BoundedMediaLane lane;
 
         private MediaRegistration(
                 Consumer<FfiEvent> handler,
                 Consumer<Throwable> onTerminalFailure,
-                SerialExecutor serialExecutor) {
-            this.handler = handler;
-            this.onTerminalFailure = onTerminalFailure;
-            this.serialExecutor = serialExecutor;
+                int laneCapacity,
+                Consumer<Runnable> scheduler,
+                FfiTransport transport,
+                Consumer<FfiEvent> onEvict) {
+            this.lane = new BoundedMediaLane(
+                    laneCapacity, scheduler, transport, handler, onTerminalFailure, onEvict);
+        }
+
+        private BoundedMediaLane lane() {
+            return lane;
         }
 
         private void dispatch(FfiEvent event) {
-            serialExecutor.execute(() -> {
-                try {
-                    handler.accept(event);
-                } catch (Throwable t) {
-                    LOGGER.error("Media stream handler failed", t);
-                }
-            });
+            lane.offer(event);
         }
 
         private void fail(Throwable error) {
-            if (onTerminalFailure == null) {
-                return;
-            }
-            serialExecutor.execute(() -> {
-                try {
-                    onTerminalFailure.accept(error);
-                } catch (Throwable t) {
-                    LOGGER.error("Media stream terminal failure callback failed", t);
-                }
-            });
+            lane.fail(error);
+        }
+
+        private void close() {
+            lane.close();
         }
     }
 

@@ -227,17 +227,16 @@ public final class AudioSource implements AutoCloseable {
         if (!handedOff) {
             guard.close();
             if (result.isCompletedExceptionally()) {
-                return result;
+                return shielded(result);
             }
             return CompletableFuture.completedFuture(null);
         }
-        CompletableFuture<Void> returned = result;
-        returned.whenComplete((ignored, error) -> {
-            if (error != null && !isCancellation(error)) {
-                guard.close();
-            }
-        });
-        return returned;
+        // Keep the native-completion future strictly private. It is the only
+        // future whose completion may release the native audio buffer: a
+        // caller invoking cancel/orTimeout/completeExceptionally on the
+        // returned copy must never free memory Rust may still be reading.
+        result.whenComplete((ignored, error) -> guard.close());
+        return shielded(result);
     }
 
     /** Clears queued audio natively and resets the local playout estimate. */

@@ -57,6 +57,8 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
     private final Track track;
     private final CopyOnWriteArrayList<Consumer<VideoFrameEvent>> frameListeners =
             new CopyOnWriteArrayList<>();
+    private final Object pushModeLock = new Object();
+    private final AtomicBoolean pullUsed = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile AutoCloseable roomResourceRegistration;
 
@@ -91,7 +93,8 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
                         newTrackRequest(trackHandle, effective),
                         newStreamHandleExtractor(),
                         state::handleEvent,
-                        state::handleTerminalFailure));
+                        state::handleTerminalFailure,
+                        effective.capacity()));
         VideoStream stream = adopt(runtime, opened, state.queue(), track);
         if (!VideoInternals.registerTrackStream(track, stream)) {
             stream.close();
@@ -121,7 +124,8 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
                         response -> response.getVideoStreamFromParticipant()
                                 .getStream().getHandle().getId(),
                         state::handleEvent,
-                        state::handleTerminalFailure));
+                        state::handleTerminalFailure,
+                        effective.capacity()));
         VideoStream stream = adopt(runtime, opened, state.queue(), null);
         stream.registerRoomResource(VideoInternals.participantRoom(participant));
         return stream;
@@ -154,7 +158,7 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
                 .setTrackHandle(trackHandle)
                 .setType(VideoStreamType.VIDEO_STREAM_NATIVE)
                 .setNormalizeStride(true)
-                .setQueueSizeFrames(0);
+                .setQueueSizeFrames(options.capacity());
         if (options.format() != null) {
             builder.setFormat(VideoFrameCodec.toProto(options.format()));
         }
@@ -171,7 +175,7 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
                         .setType(VideoStreamType.VIDEO_STREAM_NATIVE)
                         .setTrackSource(toProto(source))
                         .setNormalizeStride(true)
-                        .setQueueSizeFrames(0);
+                        .setQueueSizeFrames(options.capacity());
         if (options.format() != null) {
             builder.setFormat(VideoFrameCodec.toProto(options.format()));
         }
@@ -207,6 +211,7 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
 
     /** Blocks until the next frame arrives or the stream ends. */
     public Optional<VideoFrameEvent> nextFrame() {
+        markPullUsed();
         try {
             return Optional.ofNullable(queue.take());
         } catch (InterruptedException e) {
@@ -232,6 +237,7 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
         if (timeout.isNegative()) {
             throw new IllegalArgumentException("timeout must not be negative");
         }
+        markPullUsed();
         try {
             return Optional.ofNullable(queue.poll(timeout));
         } catch (InterruptedException e) {
@@ -295,8 +301,24 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
      */
     public void onFrame(Consumer<VideoFrameEvent> listener) {
         Objects.requireNonNull(listener, "listener");
-        if (!isEnded()) {
+        if (isEnded()) {
+            return;
+        }
+        synchronized (pushModeLock) {
             frameListeners.add(listener);
+            if (!pullUsed.get()) {
+                // Push-only consumers must not accumulate frames in the pull
+                // ring; native handles are released before queue.offer anyway.
+                queue.setRetainItems(false);
+            }
+        }
+    }
+
+    private void markPullUsed() {
+        synchronized (pushModeLock) {
+            if (pullUsed.compareAndSet(false, true)) {
+                queue.setRetainItems(true);
+            }
         }
     }
 
@@ -367,6 +389,9 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
     /** Immutable options for opening a {@link VideoStream}. */
     public static final class Options {
 
+        /** Default finite Java pull-queue and native sink bound. */
+        public static final int DEFAULT_CAPACITY = 30;
+
         private static final Options DEFAULTS = builder().build();
 
         private final VideoBufferType format;
@@ -375,10 +400,11 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
         private Options(Builder builder) {
             if (builder.capacity < 0) {
                 throw new IllegalArgumentException(
-                        "capacity must be non-negative: " + builder.capacity);
+                        "capacity must be positive: " + builder.capacity);
             }
             this.format = builder.format;
-            this.capacity = builder.capacity;
+            // Zero is treated as the finite default rather than unbounded.
+            this.capacity = builder.capacity == 0 ? DEFAULT_CAPACITY : builder.capacity;
         }
 
         public static Options defaults() {
@@ -394,7 +420,7 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
             return format;
         }
 
-        /** Internal Java queue capacity; 0 means unbounded. */
+        /** Finite Java queue and native sink bound (always positive). */
         public int capacity() {
             return capacity;
         }
@@ -402,7 +428,7 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
         public static final class Builder {
 
             private VideoBufferType format;
-            private int capacity;
+            private int capacity = DEFAULT_CAPACITY;
 
             private Builder() {
             }
@@ -472,7 +498,10 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
                 return;
             }
             VideoRotation rotation = VideoFrameCodec.fromProto(received.getRotation());
-            queue.offer(new VideoFrameEvent(frame, received.getTimestampUs(), rotation));
+            FrameMetadata metadata = received.hasMetadata()
+                    ? VideoFrameCodec.fromProto(received.getMetadata()) : null;
+            queue.offer(new VideoFrameEvent(
+                    frame, received.getTimestampUs(), rotation, metadata));
         }
 
         private void handleTerminalFailure(Throwable error) {

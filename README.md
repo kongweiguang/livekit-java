@@ -65,7 +65,10 @@ try (Room room = new Room()) {
     room.addListener(new RoomListener() {
         @Override
         public void onConnected(Room r) {
-            System.out.println("Connected to " + r.name() + " sid=" + r.sid().join());
+            // Listener callbacks run on the room callback lane; never block on
+            // room futures here. Chain the SID future asynchronously instead.
+            r.sid().thenAccept(sid ->
+                    System.out.println("Connected to " + r.name() + " sid=" + sid));
         }
 
         @Override
@@ -102,7 +105,7 @@ try (Room room = new Room()) {
 
 ### Realtime Audio
 
-Push 48 kHz mono PCM from `AudioSource` + `LocalAudioTrack`, pull remote PCM through `AudioStream`, then combine and export a WAV:
+Push 48 kHz mono PCM from `AudioSource` + `LocalAudioTrack` and pull remote PCM through `AudioStream` concurrently (the publisher must stay connected while the subscriber listens), then combine and export a WAV. Every `java` snippet below is mirrored in the compiled [`ReadmeQuickstartExamples.java`](livekit-rtc-examples/src/main/java/io/github/kongweiguang/livekit/rtc/examples/ReadmeQuickstartExamples.java) and compile-verified by `ReadmeSnippetsCompileTest`.
 
 ```java
 import io.github.kongweiguang.livekit.rtc.Room;
@@ -115,68 +118,90 @@ import io.github.kongweiguang.livekit.rtc.track.LocalAudioTrack;
 import io.github.kongweiguang.livekit.rtc.track.RemoteAudioTrack;
 import io.github.kongweiguang.livekit.rtc.track.RemoteTrack;
 import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 int sampleRate = 48_000;
 int channels = 1;
 
-// Publisher side
-AudioSource source = new AudioSource(sampleRate, channels, 2_000);
-try (Room room = new Room()) {
-    room.connect(url, publisherToken).get(15, TimeUnit.SECONDS);
-    LocalAudioTrack track = LocalAudioTrack.createAudioTrack("mic", source);
-    room.localParticipant().publishTrack(track).get(15, TimeUnit.SECONDS);
+CompletableFuture<Void> audioPublisher = CompletableFuture.runAsync(() -> {
+    AudioSource source = new AudioSource(sampleRate, channels, 2_000);
+    try (Room room = new Room()) {
+        try {
+            room.connect(url, publisherToken).get(15, TimeUnit.SECONDS);
+            LocalAudioTrack track = LocalAudioTrack.createAudioTrack("mic", source);
+            room.localParticipant().publishTrack(track).get(15, TimeUnit.SECONDS);
 
-    short[] pcm = new short[960]; // 20 ms @ 48 kHz mono
-    for (int i = 0; i < pcm.length; i++) {
-        pcm[i] = (short) Math.round(0.3 * Short.MAX_VALUE
-                * Math.sin(2.0 * Math.PI * 440.0 * i / sampleRate));
+            short[] pcm = new short[960]; // 20 ms @ 48 kHz mono
+            for (int i = 0; i < pcm.length; i++) {
+                pcm[i] = (short) Math.round(0.3 * Short.MAX_VALUE
+                        * Math.sin(2.0 * Math.PI * 440.0 * i / sampleRate));
+            }
+            for (int tick = 0; tick < 100; tick++) {
+                source.captureFrame(AudioFrame.fromPcm16(pcm, sampleRate, channels))
+                        .get(5, TimeUnit.SECONDS);
+                Thread.sleep(20);
+            }
+            source.waitForPlayout().get(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    } finally {
+        source.close();
     }
-    source.captureFrame(AudioFrame.fromPcm16(pcm, sampleRate, channels))
-            .get(5, TimeUnit.SECONDS);
-    source.waitForPlayout().get(5, TimeUnit.SECONDS);
-} finally {
-    source.close();
-}
+});
 
-// Subscriber side
-try (Room room = new Room()) {
-    room.addListener(new RoomListener() {
-        @Override
-        public void onTrackSubscribed(
-                Room r, RemoteTrack remoteTrack,
-                RemoteTrackPublication publication, RemoteParticipant participant) {
-            if (remoteTrack instanceof RemoteAudioTrack audioTrack) {
-                AudioStream stream = AudioStream.fromTrack(audioTrack,
-                        AudioStream.Options.builder()
-                                .sampleRate(sampleRate)
-                                .numChannels(channels)
-                                .build());
-                try (stream) {
-                    List<AudioFrame> frames = new ArrayList<>();
-                    // Pull frames with pollFrame/nextFrame, iterate, or use stream.onFrame(...)
-                    while (frames.size() < 100) {
-                        stream.pollFrame(Duration.ofMillis(100))
-                                .ifPresent(event -> frames.add(event.frame()));
+CompletableFuture<Void> audioSubscriber = CompletableFuture.runAsync(() -> {
+    try (Room room = new Room()) {
+        room.addListener(new RoomListener() {
+            @Override
+            public void onTrackSubscribed(
+                    Room r, RemoteTrack remoteTrack,
+                    RemoteTrackPublication publication, RemoteParticipant participant) {
+                if (remoteTrack instanceof RemoteAudioTrack audioTrack) {
+                    AudioStream stream = AudioStream.fromTrack(audioTrack,
+                            AudioStream.Options.builder()
+                                    .sampleRate(sampleRate)
+                                    .numChannels(channels)
+                                    .build());
+                    try (stream) {
+                        List<AudioFrame> frames = new ArrayList<>();
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        // Pull frames with pollFrame/nextFrame, iterate, or use stream.onFrame(...)
+                        while (!stream.isEnded() && frames.size() < 100
+                                && System.nanoTime() < deadline) {
+                            stream.pollFrame(Duration.ofMillis(100))
+                                    .ifPresent(event -> frames.add(event.frame()));
+                        }
+                        if (!frames.isEmpty()) {
+                            AudioFrame combined = AudioFrame.combine(frames);
+                            try {
+                                combined.writeWav(Path.of("received.wav"));
+                            } catch (IOException e) {
+                                throw new RuntimeException(e);
+                            }
+                        }
                     }
-                    AudioFrame combined = AudioFrame.combine(frames);
-                    byte[] wavBytes = combined.toWavBytes();
-                    combined.writeWav(Path.of("received.wav"));
                 }
             }
-        }
-    });
-    room.connect(url, subscriberToken).get(15, TimeUnit.SECONDS);
-}
+        });
+        room.connect(url, subscriberToken).get(15, TimeUnit.SECONDS);
+        Thread.sleep(2_700);
+    } catch (Exception e) {
+        throw new RuntimeException(e);
+    }
+});
+CompletableFuture.allOf(audioPublisher, audioSubscriber).get(20, TimeUnit.SECONDS);
 ```
 
 ### Realtime Video
 
-Capture packed RGBA frames with `VideoSource` + `LocalVideoTrack`, decode remote frames with `VideoStream`, and convert pixel layouts with `VideoFrame.convert(...)`:
+Capture packed RGBA frames with `VideoSource` + `LocalVideoTrack` while the subscriber concurrently decodes remote frames with `VideoStream` and converts pixel layouts with `VideoFrame.convert(...)`:
 
 ```java
 import io.github.kongweiguang.livekit.rtc.Room;
@@ -191,10 +216,13 @@ import io.github.kongweiguang.livekit.rtc.track.TrackSource;
 import io.github.kongweiguang.livekit.rtc.track.VideoCodec;
 import io.github.kongweiguang.livekit.rtc.video.VideoBufferType;
 import io.github.kongweiguang.livekit.rtc.video.VideoFrame;
+import io.github.kongweiguang.livekit.rtc.video.VideoFrameEvent;
 import io.github.kongweiguang.livekit.rtc.video.VideoRotation;
 import io.github.kongweiguang.livekit.rtc.video.VideoSource;
 import io.github.kongweiguang.livekit.rtc.video.VideoStream;
 import java.time.Duration;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 int width = 320;
@@ -207,46 +235,65 @@ for (int i = 0; i < rgba.length; i += 4) {
 }
 VideoFrame frame = new VideoFrame(width, height, VideoBufferType.RGBA, rgba);
 
-try (VideoSource source = new VideoSource(width, height);
-     Room room = new Room()) {
-    room.connect(url, publisherToken).get(15, TimeUnit.SECONDS);
-    LocalVideoTrack track = LocalVideoTrack.createVideoTrack("camera", source);
-    room.localParticipant().publishTrack(track, TrackPublishOptions.builder()
-            .source(TrackSource.CAMERA)
-            .videoCodec(VideoCodec.VP8)
-            .simulcast(false)
-            .build()).get(15, TimeUnit.SECONDS);
+CompletableFuture<Void> videoPublisher = CompletableFuture.runAsync(() -> {
+    try (VideoSource source = new VideoSource(width, height);
+         Room room = new Room()) {
+        try {
+            room.connect(url, publisherToken).get(15, TimeUnit.SECONDS);
+            LocalVideoTrack track = LocalVideoTrack.createVideoTrack("camera", source);
+            room.localParticipant().publishTrack(track, TrackPublishOptions.builder()
+                    .source(TrackSource.CAMERA)
+                    .videoCodec(VideoCodec.VP8)
+                    .simulcast(false)
+                    .build()).get(15, TimeUnit.SECONDS);
 
-    source.captureFrame(frame, 0L, VideoRotation.ROTATION_0);
-}
+            for (int i = 0; i < 20; i++) {
+                source.captureFrame(frame, i * 100_000L, VideoRotation.ROTATION_0);
+                Thread.sleep(100);
+            }
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+});
 
-try (Room room = new Room()) {
-    room.addListener(new RoomListener() {
-        @Override
-        public void onTrackSubscribed(
-                Room r, RemoteTrack remoteTrack,
-                RemoteTrackPublication publication, RemoteParticipant participant) {
-            if (remoteTrack instanceof RemoteVideoTrack videoTrack) {
-                try (VideoStream stream = VideoStream.fromTrack(videoTrack,
-                        VideoStream.Options.builder()
-                                .format(VideoBufferType.RGBA)
-                                .build())) {
-                    stream.onFrame(event -> {
-                        VideoFrame decoded = event.frame();
-                        VideoFrame i420 = decoded.convert(VideoBufferType.I420);
-                        System.out.println("Frame " + i420.width() + "x" + i420.height());
-                    });
-                    // Or pull: stream.pollFrame(Duration.ofMillis(200))
-                    stream.pollFrame(Duration.ofMillis(200)).ifPresent(event -> {
-                        VideoFrame converted = event.frame().convert(VideoBufferType.BGRA, true);
-                        System.out.println(converted.type());
-                    });
+CompletableFuture<Void> videoSubscriber = CompletableFuture.runAsync(() -> {
+    try (Room room = new Room()) {
+        room.addListener(new RoomListener() {
+            @Override
+            public void onTrackSubscribed(
+                    Room r, RemoteTrack remoteTrack,
+                    RemoteTrackPublication publication, RemoteParticipant participant) {
+                if (remoteTrack instanceof RemoteVideoTrack videoTrack) {
+                    try (VideoStream stream = VideoStream.fromTrack(videoTrack,
+                            VideoStream.Options.builder()
+                                    .format(VideoBufferType.RGBA)
+                                    .build())) {
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        int received = 0;
+                        while (!stream.isEnded() && received < 5
+                                && System.nanoTime() < deadline) {
+                            Optional<VideoFrameEvent> event =
+                                    stream.pollFrame(Duration.ofMillis(200));
+                            if (event.isPresent()) {
+                                VideoFrame converted = event.get().frame()
+                                        .convert(VideoBufferType.BGRA, true);
+                                System.out.println("Frame " + converted.width()
+                                        + "x" + converted.height() + " " + converted.type());
+                                received++;
+                            }
+                        }
+                    }
                 }
             }
-        }
-    });
-    room.connect(url, subscriberToken).get(15, TimeUnit.SECONDS);
-}
+        });
+        room.connect(url, subscriberToken).get(15, TimeUnit.SECONDS);
+        Thread.sleep(2_500);
+    } catch (Exception e) {
+        throw new RuntimeException(e);
+    }
+});
+CompletableFuture.allOf(videoPublisher, videoSubscriber).get(25, TimeUnit.SECONDS);
 ```
 
 ### Data Packets
@@ -380,7 +427,7 @@ List<RtcStats> subscribers = report.subscriberStats();
 - **Use try-with-resources** for `Room`, `AudioSource`, `VideoSource`, `AudioStream`, `VideoStream`, `LocalDataTrack`, `RemoteDataTrack`, `DataTrackStream`, stream readers and stream writers. `Room.close()` is idempotent, disconnects if needed, and releases every room/participant/publication/track handle without touching the process-wide runtime.
 - **Panic handling** — install `LiveKitRtc.setPanicHandler(error -> ...)` to observe native FFI panics. Panics enter terminal `FAILED`, fail pending operations, stop active streams, and isolate exceptions thrown by the handler. The default handler logs via SLF4J at `ERROR`. Passing `null` restores the default.
 - **Graceful shutdown** — call `LiveKitRtc.shutdown()` after closing rooms/streams for deterministic native disposal. It is idempotent, safe if the runtime was never started, safe from any thread (teardown always runs on a dedicated lifecycle thread, never on a native callback thread), and also runs from a JVM shutdown hook.
-- **Threading** — room state transitions and listener callbacks are serialized per room on an application callback executor, never on the native Tokio callback thread or control dispatcher. Listener exceptions are isolated. Media frame callbacks are delivered in order; bounded queues drop oldest frames and immediately release their native handles.
+- **Threading** — room state transitions and listener callbacks are serialized per room on an application callback executor, never on the native Tokio callback thread or control dispatcher. Listener exceptions are isolated. Media frame callbacks are delivered in order; default stream capacities are finite (`AudioStream` 100 frames, `VideoStream` 30 frames, `DataTrackStream` 64 frames), native Rust sinks are bounded, per-stream pre-processing lanes evict old frames while never dropping EOS/terminal failures, and push-only `onFrame(...)` consumers do not accumulate frames in the pull queue.
 - **Logging** — the core depends only on `slf4j-api`; add your preferred binding (for example `logback-classic` or `slf4j-simple`) in the application.
 - **Native packaging** — ship `livekit-rtc` plus the matching `livekit-rtc-natives:<classifier>` JAR. No `--enable-preview` flags or manual native path configuration are required.
 

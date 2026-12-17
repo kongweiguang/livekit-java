@@ -274,6 +274,32 @@ class OwnedHandleCoverageTest {
     }
 
     @Test
+    void videoFrameMetadataKeepsSameOwnedHandleExtractionPolicy() {
+        FfiEvent videoFrame = FfiEvent.newBuilder()
+                .setVideoStreamEvent(VideoStreamEvent.newBuilder()
+                        .setStreamHandle(2L)
+                        .setFrameReceived(VideoFrameReceived.newBuilder()
+                                .setBuffer(OwnedVideoBuffer.newBuilder()
+                                        .setHandle(handle(119))
+                                        .buildPartial())
+                                .setMetadata(io.github.kongweiguang.livekit.rtc.internal.proto
+                                        .FrameMetadata.newBuilder()
+                                        .setUserTimestamp(55L)
+                                        .setFrameId(7)
+                                        .setUserData(com.google.protobuf.ByteString
+                                                .copyFrom(new byte[] {1, 2}))
+                                        .buildPartial())
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial();
+        assertThat(OwnedHandleExtractor.extractEventHandles(videoFrame))
+                .containsExactly(119L);
+        RecordingTransport transport = new RecordingTransport();
+        OwnedHandleExtractor.dropEventHandles(videoFrame, transport);
+        assertThat(transport.attemptedDrops).containsExactly(119L);
+    }
+
+    @Test
     void extractsEveryResponseOwnedHandleCase() {
         assertThat(OwnedHandleExtractor.extractResponseHandles(FfiResponse.newBuilder()
                 .setNewAudioStream(NewAudioStreamResponse.newBuilder()

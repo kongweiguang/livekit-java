@@ -36,6 +36,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
@@ -62,21 +63,23 @@ import org.junit.jupiter.api.Timeout;
  * against a live WSL {@code livekit-server --dev}.
  *
  * <p>Two real {@link Room} clients stream 48 kHz mono PCM audio, RGBA video
- * and periodic reliable data packets in both directions for ~3 seconds while
- * the test forces {@code System.gc()} mid-stream. Afterwards the publisher
- * triggers {@code SIGNAL_RECONNECT}, the test verifies reconnect lifecycle
- * events plus a post-reconnect data packet, then closes every resource and
- * audits the process-wide runtime diagnostics for zero live native handles and
- * zero pending async operations.
+ * and periodic reliable data packets in both directions continuously. Unlike
+ * earlier versions, media and data publishers keep streaming while
+ * {@code SIGNAL_RECONNECT} is forced, and post-reconnect delivery is verified
+ * after reconnection. The soak duration is configurable with
+ * {@code -Dlivekit.soak.seconds=...} (default 5 seconds; extended runs such as
+ * {@code -Dlivekit.soak.seconds=30} work unchanged). After teardown the test
+ * audits process-wide runtime diagnostics for zero live native handles and zero
+ * pending async operations.
  */
-@Timeout(180)
+@Timeout(240)
 class SoakAndReconnectLiveServerIT {
 
     private static final int SAMPLE_RATE = 48_000;
     private static final int NUM_CHANNELS = 1;
     private static final int VIDEO_WIDTH = 160;
     private static final int VIDEO_HEIGHT = 120;
-    private static final long SOAK_DURATION_NANOS = TimeUnit.SECONDS.toNanos(3);
+    private static final double DEFAULT_SOAK_SECONDS = 5.0;
 
     @Test
     void soakReconnectAndNativeResourceAccounting() throws Exception {
@@ -87,6 +90,7 @@ class SoakAndReconnectLiveServerIT {
                 "livekit-ffi native library not configured and not on classpath; skipping live E2E");
         String apiKey = propertyOrDefault("livekit.apiKey", "devkey");
         String apiSecret = propertyOrDefault("livekit.apiSecret", "secret");
+        long soakNanos = soakDurationNanos();
         String roomName = "livekit-java-soak-e2e-" + UUID.randomUUID();
         String publisherToken = token(apiKey, apiSecret, roomName, "publisher", "Publisher");
         String subscriberToken = token(apiKey, apiSecret, roomName, "subscriber", "Subscriber");
@@ -115,6 +119,9 @@ class SoakAndReconnectLiveServerIT {
             CountDownLatch subscriberStreamsReady = new CountDownLatch(2);
             BlockingQueue<DataPacket> subscriberPackets = new LinkedBlockingQueue<>();
             BlockingQueue<DataPacket> publisherPackets = new LinkedBlockingQueue<>();
+            BlockingQueue<DataPacket> postReconnectPackets = new LinkedBlockingQueue<>();
+            AtomicInteger subscriberSoakPackets = new AtomicInteger();
+            AtomicInteger publisherSoakPackets = new AtomicInteger();
 
             subscriber.addListener(new RoomListener() {
                 @Override
@@ -125,23 +132,22 @@ class SoakAndReconnectLiveServerIT {
                         RemoteParticipant participant) {
                     try {
                         if (track instanceof RemoteAudioTrack audioTrack) {
-                            AudioStream opened = AudioStream.fromTrack(
+                            if (audioStreamRef.compareAndSet(null, AudioStream.fromTrack(
                                     audioTrack,
                                     AudioStream.Options.builder()
                                             .sampleRate(SAMPLE_RATE)
                                             .numChannels(NUM_CHANNELS)
-                                            .capacity(0)
-                                            .build());
-                            audioStreamRef.set(opened);
-                            subscriberStreamsReady.countDown();
+                                            .build()))) {
+                                subscriberStreamsReady.countDown();
+                            }
                         } else if (track instanceof RemoteVideoTrack videoTrack) {
-                            VideoStream opened = VideoStream.fromTrack(
+                            if (videoStreamRef.compareAndSet(null, VideoStream.fromTrack(
                                     videoTrack,
                                     VideoStream.Options.builder()
                                             .format(VideoBufferType.RGBA)
-                                            .build());
-                            videoStreamRef.set(opened);
-                            subscriberStreamsReady.countDown();
+                                            .build()))) {
+                                subscriberStreamsReady.countDown();
+                            }
                         }
                     } catch (Throwable t) {
                         listenerError.compareAndSet(null, t);
@@ -151,7 +157,14 @@ class SoakAndReconnectLiveServerIT {
 
                 @Override
                 public void onDataReceived(Room room, DataPacket packet) {
-                    subscriberPackets.add(packet);
+                    if ("post-reconnect".equals(packet.topic())) {
+                        postReconnectPackets.add(packet);
+                    } else {
+                        if ("soak-data".equals(packet.topic())) {
+                            subscriberSoakPackets.incrementAndGet();
+                        }
+                        subscriberPackets.add(packet);
+                    }
                 }
             });
 
@@ -161,6 +174,9 @@ class SoakAndReconnectLiveServerIT {
             publisher.addListener(new RoomListener() {
                 @Override
                 public void onDataReceived(Room room, DataPacket packet) {
+                    if ("soak-data".equals(packet.topic())) {
+                        publisherSoakPackets.incrementAndGet();
+                    }
                     publisherPackets.add(packet);
                 }
 
@@ -216,7 +232,7 @@ class SoakAndReconnectLiveServerIT {
             videoPublication.waitForSubscription().get(20, TimeUnit.SECONDS);
 
             // ----------------------------------------------------------
-            // 1. Sustained audio + video + reliable data soak with GC
+            // 1. Active media + data soak across SIGNAL_RECONNECT
             // ----------------------------------------------------------
             AtomicInteger audioFramesReceived = new AtomicInteger();
             AtomicInteger videoFramesReceived = new AtomicInteger();
@@ -224,6 +240,9 @@ class SoakAndReconnectLiveServerIT {
             AtomicLong lastVideoFrameNanos = new AtomicLong();
             AtomicReference<Throwable> collectorError = new AtomicReference<>();
             AtomicBoolean stopCollecting = new AtomicBoolean();
+            AtomicBoolean stopPublishing = new AtomicBoolean();
+            AtomicBoolean reconnectWindow = new AtomicBoolean();
+            AtomicInteger transientDataRetries = new AtomicInteger();
 
             AudioStream subscriberAudio = audioStream;
             VideoStream subscriberVideo = videoStream;
@@ -232,6 +251,9 @@ class SoakAndReconnectLiveServerIT {
                     while (!stopCollecting.get()) {
                         Optional<AudioFrameEvent> event =
                                 subscriberAudio.pollFrame(Duration.ofMillis(100));
+                        if (subscriberAudio.isEnded() && !stopCollecting.get()) {
+                            throw new AssertionError("Audio stream ended before soak stop");
+                        }
                         if (event.isPresent()) {
                             AudioFrame frame = event.get().frame();
                             if (frame.sampleRate() != SAMPLE_RATE
@@ -255,6 +277,9 @@ class SoakAndReconnectLiveServerIT {
                     while (!stopCollecting.get()) {
                         Optional<VideoFrameEvent> event =
                                 subscriberVideo.pollFrame(Duration.ofMillis(100));
+                        if (subscriberVideo.isEnded() && !stopCollecting.get()) {
+                            throw new AssertionError("Video stream ended before soak stop");
+                        }
                         if (event.isPresent()) {
                             VideoFrame frame = event.get().frame();
                             if (frame.width() <= 0 || frame.height() <= 0
@@ -280,7 +305,8 @@ class SoakAndReconnectLiveServerIT {
 
             Thread audioPublisher = new Thread(() -> {
                 try {
-                    publishSine(publisherAudioSource, SOAK_DURATION_NANOS);
+                    publishSineContinuous(
+                            publisherAudioSource, stopPublishing, senderError);
                 } catch (Throwable t) {
                     senderError.compareAndSet(null, t);
                 }
@@ -288,17 +314,16 @@ class SoakAndReconnectLiveServerIT {
 
             Thread videoPublisher = new Thread(() -> {
                 try {
-                    long startNanos = System.nanoTime();
                     long frameIndex = 0L;
                     long intervalNanos = 100_000_000L; // 10 fps
-                    while (System.nanoTime() - startNanos < SOAK_DURATION_NANOS) {
-                        long elapsed = System.nanoTime() - startNanos;
+                    while (!stopPublishing.get()) {
+                        long elapsed = Math.max(0L, (frameIndex * intervalNanos) / 1_000L);
                         publisherVideoSource.captureFrame(
                                 greenFrame,
-                                Math.max(1L, elapsed / 1_000L),
+                                Math.max(1L, elapsed),
                                 VideoRotation.ROTATION_0);
                         frameIndex++;
-                        sleepUntil(startNanos + frameIndex * intervalNanos);
+                        sleepUntil(System.nanoTime() + intervalNanos);
                     }
                 } catch (Throwable t) {
                     senderError.compareAndSet(null, t);
@@ -306,9 +331,11 @@ class SoakAndReconnectLiveServerIT {
             }, "soak-video-publisher");
 
             Thread publisherDataThread = dataPublishThread(
-                    publisher, "subscriber", "pub", SOAK_DURATION_NANOS, senderError);
+                    publisher, "subscriber", "pub", "soak-data",
+                    stopPublishing, reconnectWindow, transientDataRetries, senderError);
             Thread subscriberDataThread = dataPublishThread(
-                    subscriber, "publisher", "sub", SOAK_DURATION_NANOS, senderError);
+                    subscriber, "publisher", "sub", "soak-data",
+                    stopPublishing, reconnectWindow, transientDataRetries, senderError);
 
             long soakStartNanos = System.nanoTime();
             audioCollector.start();
@@ -318,13 +345,60 @@ class SoakAndReconnectLiveServerIT {
             publisherDataThread.start();
             subscriberDataThread.start();
 
-            sleepUntil(soakStartNanos + TimeUnit.MILLISECONDS.toNanos(1_000));
+            long preReconnectNanos = Math.min(
+                    TimeUnit.SECONDS.toNanos(1),
+                    Math.max(TimeUnit.MILLISECONDS.toNanos(200), soakNanos / 4));
+            sleepUntil(soakStartNanos + preReconnectNanos);
             System.gc();
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(100));
             System.gc();
-            sleepUntil(soakStartNanos + TimeUnit.MILLISECONDS.toNanos(2_000));
+
+            // Trigger reconnect while every publisher/collector is still active.
+            reconnectWindow.set(true);
+            publisher.simulateScenario(SimulateScenarioKind.SIGNAL_RECONNECT);
+            assertThat(reconnecting.await(30, TimeUnit.SECONDS))
+                    .as("publisher onReconnecting event")
+                    .isTrue();
+            assertThat(reconnected.await(30, TimeUnit.SECONDS))
+                    .as("publisher onReconnected event")
+                    .isTrue();
+            awaitCondition("publisher reconnected", publisher::isConnected);
+            awaitCondition("publisher state CONNECTED after reconnect",
+                    () -> publisher.connectionState() == ConnectionState.CONNECTED);
+            long reconnectCompletedNanos = System.nanoTime();
+            assertThat(connectionStates)
+                    .as("connection state transitions around reconnect")
+                    .contains(ConnectionState.RECONNECTING, ConnectionState.CONNECTED);
+
+            int audioAtReconnect = audioFramesReceived.get();
+            int videoAtReconnect = videoFramesReceived.get();
+            int subscriberSoakAtReconnect = subscriberSoakPackets.get();
+            int publisherSoakAtReconnect = publisherSoakPackets.get();
+
+            byte[] postReconnectPayload =
+                    "post-reconnect-packet".getBytes(StandardCharsets.UTF_8);
+            publisher.localParticipant()
+                    .publishData(
+                            postReconnectPayload,
+                            DataPublishOptions.builder()
+                                    .kind(DataPacketKind.RELIABLE)
+                                    .destinationIdentities(List.of("subscriber"))
+                                    .topic("post-reconnect")
+                                    .build())
+                    .get(20, TimeUnit.SECONDS);
+
+            // Absorb callbacks still in flight from the reconnect transition,
+            // then treat later failures as real errors.
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(500));
+            reconnectWindow.set(false);
+
+            long endNanos = Math.max(
+                    soakStartNanos + soakNanos,
+                    reconnectCompletedNanos + TimeUnit.MILLISECONDS.toNanos(1_000));
+            sleepUntil(endNanos);
             System.gc();
 
+            stopPublishing.set(true);
             audioPublisher.join(15_000);
             videoPublisher.join(15_000);
             publisherDataThread.join(15_000);
@@ -337,8 +411,7 @@ class SoakAndReconnectLiveServerIT {
                 throw new AssertionError("Soak sender failed", senderError.get());
             }
 
-            // Brief drain window so in-flight frames/packets arrive before stopping collectors.
-            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(700));
+            lockSupportPark(300);
             stopCollecting.set(true);
             audioCollector.join(10_000);
             videoCollector.join(10_000);
@@ -368,51 +441,32 @@ class SoakAndReconnectLiveServerIT {
                         assertThat(packet.topic()).isEqualTo("soak-data");
                         assertThat(packet.data()).isNotEmpty();
                     });
-            long continuousThreshold = soakStartNanos + TimeUnit.MILLISECONDS.toNanos(1_500);
+
+            // Continuous delivery AFTER reconnect for every active media kind.
             assertThat(lastAudioFrameNanos.get())
-                    .as("audio received continuously through mid-stream GC")
-                    .isGreaterThan(continuousThreshold);
+                    .as("audio received continuously after reconnect")
+                    .isGreaterThan(reconnectCompletedNanos);
             assertThat(lastVideoFrameNanos.get())
-                    .as("video received continuously through mid-stream GC")
-                    .isGreaterThan(continuousThreshold);
+                    .as("video received continuously after reconnect")
+                    .isGreaterThan(reconnectCompletedNanos);
+            assertThat(audioFrames).as("audio frames after reconnect")
+                    .isGreaterThan(audioAtReconnect);
+            assertThat(videoFrames).as("video frames after reconnect")
+                    .isGreaterThan(videoAtReconnect);
+            assertThat(subscriberSoakPackets.get()).as("publisher->subscriber data after reconnect")
+                    .isGreaterThan(subscriberSoakAtReconnect);
+            assertThat(publisherSoakPackets.get()).as("subscriber->publisher data after reconnect")
+                    .isGreaterThan(publisherSoakAtReconnect);
 
-            // ----------------------------------------------------------
-            // 2. Signal reconnect lifecycle + post-reconnect data packet
-            // ----------------------------------------------------------
-            publisher.simulateScenario(SimulateScenarioKind.SIGNAL_RECONNECT);
-            assertThat(reconnecting.await(30, TimeUnit.SECONDS))
-                    .as("publisher onReconnecting event")
-                    .isTrue();
-            assertThat(reconnected.await(30, TimeUnit.SECONDS))
-                    .as("publisher onReconnected event")
-                    .isTrue();
-            awaitCondition("publisher reconnected", publisher::isConnected);
-            awaitCondition("publisher state CONNECTED after reconnect",
-                    () -> publisher.connectionState() == ConnectionState.CONNECTED);
-            assertThat(connectionStates)
-                    .as("connection state transitions around reconnect")
-                    .contains(ConnectionState.RECONNECTING, ConnectionState.CONNECTED);
-
-            byte[] postReconnectPayload =
-                    "post-reconnect-packet".getBytes(StandardCharsets.UTF_8);
-            publisher.localParticipant()
-                    .publishData(
-                            postReconnectPayload,
-                            DataPublishOptions.builder()
-                                    .kind(DataPacketKind.RELIABLE)
-                                    .destinationIdentities(List.of("subscriber"))
-                                    .topic("post-reconnect")
-                                    .build())
-                    .get(20, TimeUnit.SECONDS);
             DataPacket postReconnectPacket = awaitPacket(
-                    subscriberPackets, "post-reconnect", postReconnectPayload, 20_000);
+                    postReconnectPackets, "post-reconnect", postReconnectPayload, 20_000);
             assertThat(postReconnectPacket).as("post-reconnect data packet delivered").isNotNull();
             assertThat(postReconnectPacket.kind()).isEqualTo(DataPacketKind.RELIABLE);
             assertThat(postReconnectPacket.participant()).isNotNull();
             assertThat(postReconnectPacket.participant().identity()).isEqualTo("publisher");
 
             // ----------------------------------------------------------
-            // 3. Teardown + native handle / pending operation accounting
+            // 2. Teardown + explicit native handle / pending operation accounting
             // ----------------------------------------------------------
             audioStream.close();
             audioStream = null;
@@ -434,21 +488,21 @@ class SoakAndReconnectLiveServerIT {
             publisher.close();
             subscriber.close();
 
-            int liveHandles = -1;
-            int pendingOperations = -1;
+            int liveHandleCount = -1;
+            int pendingOperationCount = -1;
             long auditDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
             while (System.nanoTime() < auditDeadline) {
-                liveHandles = LiveKitRtc.liveNativeHandleCount();
-                pendingOperations = LiveKitRtc.pendingNativeOperationCount();
-                if (liveHandles == 0 && pendingOperations == 0) {
+                liveHandleCount = LiveKitRtc.liveNativeHandleCount();
+                pendingOperationCount = LiveKitRtc.pendingNativeOperationCount();
+                if (liveHandleCount == 0 && pendingOperationCount == 0) {
                     break;
                 }
                 LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(20));
             }
-            assertThat(liveHandles)
+            assertThat(liveHandleCount)
                     .as("live native handles after closing rooms, streams and sources")
                     .isZero();
-            assertThat(pendingOperations)
+            assertThat(pendingOperationCount)
                     .as("pending async FFI operations after closing rooms")
                     .isZero();
         } finally {
@@ -488,29 +542,64 @@ class SoakAndReconnectLiveServerIT {
         assertThat(panic.get()).as("native panic during soak/reconnect E2E").isNull();
     }
 
+    private static long soakDurationNanos() {
+        String configured = System.getProperty("livekit.soak.seconds");
+        double seconds = DEFAULT_SOAK_SECONDS;
+        if (configured != null && !configured.isBlank()) {
+            try {
+                seconds = Double.parseDouble(configured.trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException(
+                        "Invalid -Dlivekit.soak.seconds value: " + configured, e);
+            }
+        }
+        if (!Double.isFinite(seconds) || seconds <= 0.0) {
+            throw new IllegalArgumentException(
+                    "livekit.soak.seconds must be positive and finite: " + configured);
+        }
+        return Math.round(seconds * 1_000_000_000.0);
+    }
+
     private static Thread dataPublishThread(
             Room room,
             String destinationIdentity,
             String prefix,
-            long durationNanos,
+            String topic,
+            AtomicBoolean stop,
+            AtomicBoolean reconnectWindow,
+            AtomicInteger transientRetries,
             AtomicReference<Throwable> error) {
         Thread thread = new Thread(() -> {
             try {
-                long startNanos = System.nanoTime();
                 int sequence = 0;
-                while (System.nanoTime() - startNanos < durationNanos) {
+                while (!stop.get()) {
                     byte[] payload = (prefix + "-" + sequence).getBytes(StandardCharsets.UTF_8);
-                    room.localParticipant()
-                            .publishData(
-                                    payload,
-                                    DataPublishOptions.builder()
-                                            .kind(DataPacketKind.RELIABLE)
-                                            .destinationIdentities(List.of(destinationIdentity))
-                                            .topic("soak-data")
-                                            .build())
-                            .get(10, TimeUnit.SECONDS);
-                    sequence++;
-                    sleepUntil(startNanos + sequence * 100_000_000L);
+                    try {
+                        room.localParticipant()
+                                .publishData(
+                                        payload,
+                                        DataPublishOptions.builder()
+                                                .kind(DataPacketKind.RELIABLE)
+                                                .destinationIdentities(List.of(destinationIdentity))
+                                                .topic(topic)
+                                                .build())
+                                .get(10, TimeUnit.SECONDS);
+                        sequence++;
+                    } catch (Throwable publishFailure) {
+                        if (stop.get()) {
+                            break;
+                        }
+                        if (reconnectWindow.get()) {
+                            // Reconnect can reject in-flight data briefly; retry
+                            // the same sequence while leaving the socket active.
+                            transientRetries.incrementAndGet();
+                            sleepUntil(System.nanoTime()
+                                    + TimeUnit.MILLISECONDS.toNanos(50));
+                            continue;
+                        }
+                        throw publishFailure;
+                    }
+                    sleepUntil(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100));
                 }
             } catch (Throwable t) {
                 error.compareAndSet(null, t);
@@ -519,13 +608,14 @@ class SoakAndReconnectLiveServerIT {
         return thread;
     }
 
-    private static void publishSine(AudioSource source, long durationNanos) throws Exception {
+    private static void publishSineContinuous(
+            AudioSource source,
+            AtomicBoolean stop,
+            AtomicReference<Throwable> error) throws Exception {
         int frameSamples = SAMPLE_RATE / 50; // 20 ms
-        long totalFrames = Math.max(1L, Math.round(
-                durationNanos / 20_000_000.0));
-        long startNanos = System.nanoTime();
         long sampleIndex = 0;
-        for (long frameIndex = 0; frameIndex < totalFrames; frameIndex++) {
+        long nextFrameNanos = System.nanoTime();
+        while (!stop.get()) {
             short[] pcm = new short[frameSamples];
             for (int i = 0; i < frameSamples; i++) {
                 double t = (sampleIndex + i) / (double) SAMPLE_RATE;
@@ -535,9 +625,19 @@ class SoakAndReconnectLiveServerIT {
             sampleIndex += frameSamples;
             source.captureFrame(AudioFrame.fromPcm16(pcm, SAMPLE_RATE, NUM_CHANNELS))
                     .get(5, TimeUnit.SECONDS);
-            sleepUntil(startNanos + (frameIndex + 1) * 20_000_000L);
+            nextFrameNanos += 20_000_000L;
+            if (nextFrameNanos < System.nanoTime() - 200_000_000L) {
+                nextFrameNanos = System.nanoTime();
+            }
+            sleepUntil(nextFrameNanos);
         }
-        source.waitForPlayout().get(5, TimeUnit.SECONDS);
+        try {
+            source.waitForPlayout().get(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            if (!stop.get()) {
+                error.compareAndSet(null, e);
+            }
+        }
     }
 
     private static byte[] solidRgba(int width, int height, int r, int g, int b, int a) {
@@ -570,12 +670,15 @@ class SoakAndReconnectLiveServerIT {
             if (packet == null) {
                 continue;
             }
-            if (topic.equals(packet.topic())
-                    && java.util.Arrays.equals(payload, packet.data())) {
+            if (topic.equals(packet.topic()) && Arrays.equals(payload, packet.data())) {
                 return packet;
             }
         }
         return null;
+    }
+
+    private static void lockSupportPark(long millis) {
+        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(millis));
     }
 
     private static void sleepUntil(long targetNanos) {

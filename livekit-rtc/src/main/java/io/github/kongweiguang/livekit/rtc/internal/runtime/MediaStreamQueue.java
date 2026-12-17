@@ -6,6 +6,8 @@ package io.github.kongweiguang.livekit.rtc.internal.runtime;
 import io.github.kongweiguang.livekit.rtc.LiveKitException;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -14,20 +16,29 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Bounded (or explicitly unbounded) media ring queue with non-droppable EOS
- * and terminal error states.
+ * Always-bounded media ring queue with non-droppable EOS and terminal error
+ * states.
  *
- * <p>When a bounded queue overflows, the oldest item is removed and handed to
- * {@code onEvict} immediately so native frame handles are released. EOS and
- * terminal errors live outside the ring capacity and are therefore never
- * discarded when the queue is full. Blocking pulls wake on item arrival, EOS
- * and terminal failure.
+ * <p>Capacity is always finite: {@code 0} selects {@link #DEFAULT_CAPACITY}
+ * rather than unbounded buffering. When full, the oldest retained item is
+ * removed and handed to {@code onEvict} immediately so native frame handles are
+ * released. EOS and terminal errors live outside the ring capacity and are
+ * therefore never discarded when the queue is full.
+ *
+ * <p>Push-only consumers can disable pull retention with
+ * {@link #setRetainItems(boolean)}: items are still delivered to the push
+ * listener but are not accumulated in the pull ring, eliminating retention
+ * growth for applications that only use {@code onFrame(...)}. Blocking pulls
+ * wake on item arrival, EOS and terminal failure.
  *
  * @param <T> queued frame/event type
  */
 public final class MediaStreamQueue<T> {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(MediaStreamQueue.class);
+
+    /** Finite default used when a caller supplies capacity {@code 0}. */
+    public static final int DEFAULT_CAPACITY = 64;
 
     private final int capacity;
     private final Consumer<T> onEvict;
@@ -36,11 +47,13 @@ public final class MediaStreamQueue<T> {
     private final Condition notEmpty = lock.newCondition();
 
     private volatile Consumer<T> pushListener;
+    private boolean retainItems = true;
     private boolean eos;
     private Throwable terminalError;
 
     /**
-     * @param capacity positive bounded capacity, or {@code 0} for unbounded
+     * @param capacity positive bounded capacity; {@code 0} selects
+     *                 {@link #DEFAULT_CAPACITY} (never unbounded)
      * @param onEvict  callback invoked with each evicted item (and with items
      *                 offered after termination), may be {@code null}
      */
@@ -48,7 +61,7 @@ public final class MediaStreamQueue<T> {
         if (capacity < 0) {
             throw new IllegalArgumentException("capacity must be >= 0: " + capacity);
         }
-        this.capacity = capacity;
+        this.capacity = capacity == 0 ? DEFAULT_CAPACITY : capacity;
         this.onEvict = onEvict != null ? onEvict : item -> { };
         this.items = new ArrayDeque<>();
     }
@@ -70,6 +83,43 @@ public final class MediaStreamQueue<T> {
         }
     }
 
+    /** True when offered items are retained for pull consumption. */
+    public boolean retainsItems() {
+        lock.lock();
+        try {
+            return retainItems;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Enables or disables retention for pull consumers. Disabling drops any
+     * currently retained items through {@code onEvict}; push delivery
+     * continues independently.
+     */
+    public void setRetainItems(boolean retain) {
+        List<T> dropped = null;
+        lock.lock();
+        try {
+            if (retainItems == retain) {
+                return;
+            }
+            retainItems = retain;
+            if (!retain && !items.isEmpty()) {
+                dropped = new ArrayList<>(items);
+                items.clear();
+            }
+        } finally {
+            lock.unlock();
+        }
+        if (dropped != null) {
+            for (T item : dropped) {
+                invokeEvict(item);
+            }
+        }
+    }
+
     /** Installs a lightweight non-blocking push notification hook. */
     public void setPushListener(Consumer<T> pushListener) {
         this.pushListener = pushListener;
@@ -87,11 +137,13 @@ public final class MediaStreamQueue<T> {
             if (eos || terminalError != null) {
                 accepted = false;
             } else {
-                if (capacity > 0 && items.size() >= capacity) {
-                    evicted = items.removeFirst();
+                if (retainItems) {
+                    if (items.size() >= capacity) {
+                        evicted = items.removeFirst();
+                    }
+                    items.addLast(item);
+                    notEmpty.signal();
                 }
-                items.addLast(item);
-                notEmpty.signal();
                 accepted = true;
             }
         } finally {

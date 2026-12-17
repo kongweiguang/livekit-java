@@ -153,6 +153,31 @@ class PublicApiHygieneTest {
     }
 
     @Test
+    void mediaStreamDefaultsAreFiniteAndVideoFrameEventExposesMetadataCompatibly()
+            throws Exception {
+        assertThat(io.github.kongweiguang.livekit.rtc.audio.AudioStream.Options.defaults()
+                .capacity()).isEqualTo(100);
+        assertThat(io.github.kongweiguang.livekit.rtc.video.VideoStream.Options.defaults()
+                .capacity()).isEqualTo(30);
+        assertThat(io.github.kongweiguang.livekit.rtc.data.DataTrackStream.Options.defaults()
+                .capacity()).isEqualTo(64);
+
+        Class<?> eventType = io.github.kongweiguang.livekit.rtc.video.VideoFrameEvent.class;
+        assertThat(eventType.getRecordComponents()).hasSize(4);
+        assertThat(eventType.getRecordComponents()[3].getName()).isEqualTo("metadata");
+        assertThat(eventType.getConstructor(
+                io.github.kongweiguang.livekit.rtc.video.VideoFrame.class,
+                long.class,
+                io.github.kongweiguang.livekit.rtc.video.VideoRotation.class)).isNotNull();
+
+        Class<?> laneType = Class.forName(
+                "io.github.kongweiguang.livekit.rtc.internal.runtime.BoundedMediaLane");
+        assertThat(Modifier.isPublic(laneType.getModifiers()))
+                .as("bounded media lane must stay internal")
+                .isFalse();
+    }
+
+    @Test
     void domainClassesDoNotExposeInternalLifecycleMutatorsOrHandleMethods() {
         assertNoPublicMethods(
                 io.github.kongweiguang.livekit.rtc.track.Track.class,

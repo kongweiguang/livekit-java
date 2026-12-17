@@ -30,6 +30,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
@@ -209,6 +210,47 @@ class AVSynchronizerTest {
         assertThat(fake.requestCount(FfiRequest.MessageCase.CAPTURE_AUDIO_FRAME))
                 .isEqualTo(audioRequests);
         assertThat(fake.openBufferCount()).isZero();
+    }
+
+    @Test
+    void reentrantDrainContinuationRunsOffLockAndCanCallBackIntoSynchronizer() throws Exception {
+        ControllablePacer pacer = new ControllablePacer();
+        sync = new AVSynchronizer(
+                audioSource, videoSource, 10.0, 100.0, 300.0, pacer);
+        pacer.blockNextAwait();
+        sync.captureVideo(videoFrame(1), 1_000L);
+        sync.captureVideo(videoFrame(2), 2_000L);
+        assertThat(pacer.awaitEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+        CompletableFuture<Void> drained = sync.waitForPlayout();
+        assertThat(drained.isDone()).isFalse();
+        CountDownLatch continuationDone = new CountDownLatch(1);
+        AtomicReference<Throwable> continuationError = new AtomicReference<>();
+        AtomicReference<String> continuationThread = new AtomicReference<>();
+        drained.thenRun(() -> {
+            continuationThread.set(Thread.currentThread().getName());
+            try {
+                // Re-enter the synchronizer from the inline continuation: enqueue
+                // another frame and block waiting for its drain completion. If
+                // completion ran while holding the lock on the pacing worker this
+                // would deadlock.
+                sync.captureVideo(videoFrame(3), 3_000L);
+                sync.waitForPlayout().get(2, TimeUnit.SECONDS);
+                assertThat(sync.actualFps()).isNotNaN();
+                sync.reset();
+            } catch (Throwable t) {
+                continuationError.set(t);
+            } finally {
+                continuationDone.countDown();
+            }
+        });
+
+        pacer.releaseBlockedAwait();
+        assertThat(continuationDone.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(continuationError.get()).isNull();
+        assertThat(continuationThread.get()).startsWith("livekit-av-sync-drain");
+        awaitCondition("nested frame captured",
+                () -> fake.requestCount(FfiRequest.MessageCase.CAPTURE_VIDEO_FRAME) == 3);
     }
 
     @Test

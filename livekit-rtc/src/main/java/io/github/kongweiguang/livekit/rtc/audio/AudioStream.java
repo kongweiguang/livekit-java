@@ -64,6 +64,8 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
     private final Track track;
     private final CopyOnWriteArrayList<Consumer<AudioFrameEvent>> frameListeners =
             new CopyOnWriteArrayList<>();
+    private final Object pushModeLock = new Object();
+    private final AtomicBoolean pullUsed = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile AutoCloseable roomResourceRegistration;
     private final FrameProcessor<AudioFrame> frameProcessor;
@@ -107,7 +109,8 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
                         newTrackRequest(trackHandle, effective),
                         newStreamHandleExtractor(),
                         state::handleEvent,
-                        state::handleTerminalFailure));
+                        state::handleTerminalFailure,
+                        effective.capacity()));
         AudioStream stream = adopt(runtime, opened, state.queue(), track, processor, autoClose);
         if (!AudioInternals.registerTrackStream(track, stream)) {
             stream.close();
@@ -142,7 +145,8 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
                         response -> response.getAudioStreamFromParticipant()
                                 .getStream().getHandle().getId(),
                         state::handleEvent,
-                        state::handleTerminalFailure));
+                        state::handleTerminalFailure,
+                        effective.capacity()));
         AudioStream stream = adopt(runtime, opened, state.queue(), null, processor, autoClose);
         stream.registerRoomResource(AudioInternals.participantRoom(participant));
         return stream;
@@ -179,7 +183,7 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
                 .setType(AudioStreamType.AUDIO_STREAM_NATIVE)
                 .setSampleRate(options.sampleRate())
                 .setNumChannels(options.numChannels())
-                .setQueueSizeFrames(0);
+                .setQueueSizeFrames(options.capacity());
         if (options.frameSizeMs() != null) {
             builder.setFrameSizeMs(options.frameSizeMs());
         }
@@ -202,7 +206,7 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
                         .setTrackSource(toProto(source))
                         .setSampleRate(options.sampleRate())
                         .setNumChannels(options.numChannels())
-                        .setQueueSizeFrames(0);
+                        .setQueueSizeFrames(options.capacity());
         if (options.frameSizeMs() != null) {
             builder.setFrameSizeMs(options.frameSizeMs());
         }
@@ -245,6 +249,7 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
 
     /** Blocks until the next frame arrives or the stream ends. */
     public Optional<AudioFrameEvent> nextFrame() {
+        markPullUsed();
         try {
             return Optional.ofNullable(queue.take());
         } catch (InterruptedException e) {
@@ -270,6 +275,7 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
         if (timeout.isNegative()) {
             throw new IllegalArgumentException("timeout must not be negative");
         }
+        markPullUsed();
         try {
             return Optional.ofNullable(queue.poll(timeout));
         } catch (InterruptedException e) {
@@ -333,8 +339,24 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
      */
     public void onFrame(Consumer<AudioFrameEvent> listener) {
         Objects.requireNonNull(listener, "listener");
-        if (!isEnded()) {
+        if (isEnded()) {
+            return;
+        }
+        synchronized (pushModeLock) {
             frameListeners.add(listener);
+            if (!pullUsed.get()) {
+                // Push-only consumers must not accumulate frames in the pull
+                // ring; native handles are released before queue.offer anyway.
+                queue.setRetainItems(false);
+            }
+        }
+    }
+
+    private void markPullUsed() {
+        synchronized (pushModeLock) {
+            if (pullUsed.compareAndSet(false, true)) {
+                queue.setRetainItems(true);
+            }
         }
     }
 
@@ -507,6 +529,9 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
     /** Immutable options for opening an {@link AudioStream}. */
     public static final class Options {
 
+        /** Default finite Java pull-queue and native sink bound. */
+        public static final int DEFAULT_CAPACITY = 100;
+
         private static final Options DEFAULTS = builder().build();
 
         private final int sampleRate;
@@ -528,7 +553,7 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
             }
             if (builder.capacity < 0) {
                 throw new IllegalArgumentException(
-                        "capacity must be non-negative: " + builder.capacity);
+                        "capacity must be positive: " + builder.capacity);
             }
             if (builder.frameSizeMs != null && builder.frameSizeMs <= 0) {
                 throw new IllegalArgumentException(
@@ -536,7 +561,8 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
             }
             this.sampleRate = builder.sampleRate;
             this.numChannels = builder.numChannels;
-            this.capacity = builder.capacity;
+            // Zero is treated as the finite default rather than unbounded.
+            this.capacity = builder.capacity == 0 ? DEFAULT_CAPACITY : builder.capacity;
             this.frameSizeMs = builder.frameSizeMs;
             this.noiseCancellation = builder.noiseCancellation;
             this.frameProcessor = builder.frameProcessor;
@@ -559,7 +585,7 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
             return numChannels;
         }
 
-        /** Internal Java queue capacity; 0 means unbounded. */
+        /** Finite Java queue and native sink bound (always positive). */
         public int capacity() {
             return capacity;
         }
@@ -595,7 +621,7 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
 
             private int sampleRate = 48_000;
             private int numChannels = 1;
-            private int capacity = 0;
+            private int capacity = DEFAULT_CAPACITY;
             private Integer frameSizeMs;
             private NoiseCancellationOptions noiseCancellation;
             private FrameProcessor<AudioFrame> frameProcessor;

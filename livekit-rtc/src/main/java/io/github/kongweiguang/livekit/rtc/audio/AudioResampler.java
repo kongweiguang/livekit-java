@@ -20,16 +20,19 @@ import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Native SoX-backed PCM16 resampler matching Python's
  * {@code AudioResampler}. Input and output are interleaved 16-bit signed
  * little-endian PCM.
  *
- * <p>Each push copies input bytes into a native buffer that remains alive for
- * the synchronous native request, copies produced output bytes via
- * {@code readMemory}, and releases the owned resampler handle on
- * {@link #close()}.
+ * <p>Rust {@code SoxResampler} owns a single reusable output vector and
+ * returns a raw pointer into it. Operations are therefore strictly serialized
+ * per resampler and the owned handle borrow is held across both the native
+ * request and the subsequent Java memory copy, so neither a concurrent
+ * {@link #close()} nor a concurrent {@link #push(byte[])} / {@link #flush()}
+ * can free or overwrite the output buffer before Java owns the copied PCM.
  */
 public final class AudioResampler implements AutoCloseable {
 
@@ -39,6 +42,7 @@ public final class AudioResampler implements AutoCloseable {
     private final int numChannels;
     private final AudioResamplerQuality quality;
     private final FfiHandle handle;
+    private final ReentrantLock opLock = new ReentrantLock();
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public AudioResampler(int inputRate, int outputRate) {
@@ -143,61 +147,74 @@ public final class AudioResampler implements AutoCloseable {
     /** Resamples raw interleaved PCM16 little-endian bytes. */
     public List<AudioFrame> push(byte[] pcmLittleEndian) {
         Objects.requireNonNull(pcmLittleEndian, "pcmLittleEndian");
-        if (closed.get()) {
-            throw new LiveKitException("AudioResampler is closed");
-        }
-        if (pcmLittleEndian.length == 0) {
-            return List.of();
-        }
-        NativeBuffer buffer = runtime.allocateBuffer(pcmLittleEndian);
-        PushSoxResamplerResponse response;
+        opLock.lock();
         try {
-            response = handle.withBorrow(handleId -> {
-                FfiResponse ffiResponse = runtime.sendRequest(FfiRequest.newBuilder()
-                        .setPushSoxResampler(PushSoxResamplerRequest.newBuilder()
-                                .setResamplerHandle(handleId)
-                                .setDataPtr(buffer.address())
-                                .setSize(buffer.length())
-                                .buildPartial())
-                        .buildPartial());
-                if (ffiResponse == null || !ffiResponse.hasPushSoxResampler()) {
-                    throw new LiveKitException(
-                            "PushSoxResamplerResponse was missing from FFI response");
-                }
-                return ffiResponse.getPushSoxResampler();
-            });
+            if (closed.get()) {
+                throw new LiveKitException("AudioResampler is closed");
+            }
+            if (pcmLittleEndian.length == 0) {
+                return List.of();
+            }
+            NativeBuffer buffer = runtime.allocateBuffer(pcmLittleEndian);
+            try {
+                return handle.withBorrow(handleId -> {
+                    FfiResponse ffiResponse = runtime.sendRequest(FfiRequest.newBuilder()
+                            .setPushSoxResampler(PushSoxResamplerRequest.newBuilder()
+                                    .setResamplerHandle(handleId)
+                                    .setDataPtr(buffer.address())
+                                    .setSize(buffer.length())
+                                    .buildPartial())
+                            .buildPartial());
+                    if (ffiResponse == null || !ffiResponse.hasPushSoxResampler()) {
+                        throw new LiveKitException(
+                                "PushSoxResamplerResponse was missing from FFI response");
+                    }
+                    PushSoxResamplerResponse response = ffiResponse.getPushSoxResampler();
+                    if (response.hasError() && !response.getError().isEmpty()) {
+                        throw new LiveKitException(
+                                "Failed to resample audio: " + response.getError());
+                    }
+                    // Must stay inside withBorrow: Rust output_ptr points into
+                    // the resampler's reusable out_buf until the next op/close.
+                    return decodeOutput(response.getOutputPtr(), response.getSize());
+                });
+            } finally {
+                buffer.close();
+            }
         } finally {
-            buffer.close();
+            opLock.unlock();
         }
-        if (response.hasError() && !response.getError().isEmpty()) {
-            throw new LiveKitException("Failed to resample audio: " + response.getError());
-        }
-        return decodeOutput(response.getOutputPtr(), response.getSize());
     }
 
     /**
      * Flushes buffered resampler state and returns any remaining output frames.
      */
     public List<AudioFrame> flush() {
-        if (closed.get()) {
-            throw new LiveKitException("AudioResampler is closed");
-        }
-        FlushSoxResamplerResponse response = handle.withBorrow(handleId -> {
-            FfiResponse ffiResponse = runtime.sendRequest(FfiRequest.newBuilder()
-                    .setFlushSoxResampler(FlushSoxResamplerRequest.newBuilder()
-                            .setResamplerHandle(handleId)
-                            .buildPartial())
-                    .buildPartial());
-            if (ffiResponse == null || !ffiResponse.hasFlushSoxResampler()) {
-                throw new LiveKitException(
-                        "FlushSoxResamplerResponse was missing from FFI response");
+        opLock.lock();
+        try {
+            if (closed.get()) {
+                throw new LiveKitException("AudioResampler is closed");
             }
-            return ffiResponse.getFlushSoxResampler();
-        });
-        if (response.hasError() && !response.getError().isEmpty()) {
-            throw new LiveKitException("Failed to flush audio resampler: " + response.getError());
+            return handle.withBorrow(handleId -> {
+                FfiResponse ffiResponse = runtime.sendRequest(FfiRequest.newBuilder()
+                        .setFlushSoxResampler(FlushSoxResamplerRequest.newBuilder()
+                                .setResamplerHandle(handleId)
+                                .buildPartial())
+                        .buildPartial());
+                if (ffiResponse == null || !ffiResponse.hasFlushSoxResampler()) {
+                    throw new LiveKitException(
+                            "FlushSoxResamplerResponse was missing from FFI response");
+                }
+                FlushSoxResamplerResponse response = ffiResponse.getFlushSoxResampler();
+                if (response.hasError() && !response.getError().isEmpty()) {
+                    throw new LiveKitException(
+                            "Failed to flush audio resampler: " + response.getError());
+                }
+                return decodeOutput(response.getOutputPtr(), response.getSize());
+            });
+        } finally {
+            opLock.unlock();
         }
-        return decodeOutput(response.getOutputPtr(), response.getSize());
     }
 
     private List<AudioFrame> decodeOutput(long outputPtr, int sizeField) {
@@ -226,8 +243,13 @@ public final class AudioResampler implements AutoCloseable {
 
     @Override
     public void close() {
-        if (closed.compareAndSet(false, true)) {
-            handle.close();
+        opLock.lock();
+        try {
+            if (closed.compareAndSet(false, true)) {
+                handle.close();
+            }
+        } finally {
+            opLock.unlock();
         }
     }
 

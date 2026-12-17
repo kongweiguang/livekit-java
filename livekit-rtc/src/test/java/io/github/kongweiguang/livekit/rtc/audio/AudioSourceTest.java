@@ -119,6 +119,32 @@ class AudioSourceTest {
     }
 
     @Test
+    void callerTimeoutAndCompleteExceptionallyDoNotReleaseNativeBufferEarly() throws Exception {
+        CompletableFuture<Void> timed = source.captureFrame(oneSecondFrame(48_000));
+        long timedAsyncId = fake.lastRequest(FfiRequest.MessageCase.CAPTURE_AUDIO_FRAME)
+                .getCaptureAudioFrame().getRequestAsyncId();
+        timed.orTimeout(10, TimeUnit.MILLISECONDS);
+        awaitCondition("returned capture future times out", timed::isCompletedExceptionally);
+        assertThat(fake.openBufferCount()).isEqualTo(1);
+        assertThat(fake.lastBuffer().closed).isFalse();
+
+        // Even an explicit caller-side failure on the returned copy must not
+        // close the native buffer that Rust may still be reading.
+        CompletableFuture<Void> externallyFailed =
+                source.captureFrame(oneSecondFrame(48_000));
+        long failedAsyncId = fake.lastRequest(FfiRequest.MessageCase.CAPTURE_AUDIO_FRAME)
+                .getCaptureAudioFrame().getRequestAsyncId();
+        assertThat(externallyFailed.completeExceptionally(
+                new IllegalStateException("caller failed"))).isTrue();
+        assertThat(fake.openBufferCount()).isEqualTo(2);
+
+        fake.emit(captureCallback(timedAsyncId, null));
+        fake.emit(captureCallback(failedAsyncId, null));
+        awaitCondition("native callbacks release both buffers",
+                () -> fake.openBufferCount() == 0);
+    }
+
+    @Test
     void clearQueueIsOrderedWithCaptureSubmissionAndResetsBacklog() throws Exception {
         CountDownLatch captureEntered = new CountDownLatch(1);
         CountDownLatch releaseCapture = new CountDownLatch(1);

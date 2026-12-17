@@ -142,9 +142,10 @@ public final class AudioMixer implements AutoCloseable, Iterable<AudioFrame> {
         synchronized (lock) {
             StreamState removed = streams.remove(key);
             if (removed != null) {
+                // Only the mixer loop owns/mutates per-source pending PCM
+                // arrays; removal just flags the source so mixRound can
+                // reclaim it without racing array reads.
                 removed.removed = true;
-                removed.pending = new short[0];
-                removed.pendingLen = 0;
                 lock.notifyAll();
             }
         }
@@ -223,6 +224,8 @@ public final class AudioMixer implements AutoCloseable, Iterable<AudioFrame> {
 
         for (StreamState state : snapshot) {
             if (state.removed) {
+                state.pending = new short[0];
+                state.pendingLen = 0;
                 continue;
             }
             boolean hadData = state.pendingLen > 0;
@@ -260,6 +263,11 @@ public final class AudioMixer implements AutoCloseable, Iterable<AudioFrame> {
                 break;
             }
 
+            if (state.removed) {
+                state.pending = new short[0];
+                state.pendingLen = 0;
+                continue;
+            }
             if (hadData) {
                 anyData = true;
             }
@@ -381,8 +389,6 @@ public final class AudioMixer implements AutoCloseable, Iterable<AudioFrame> {
             ending = true;
             for (StreamState state : streams.values()) {
                 state.removed = true;
-                state.pending = new short[0];
-                state.pendingLen = 0;
             }
             streams.clear();
             lock.notifyAll();
