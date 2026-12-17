@@ -5,254 +5,50 @@ package io.github.kongweiguang.livekit.rtc;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
-import io.github.kongweiguang.livekit.rtc.audio.AudioFrameEvent;
-import io.github.kongweiguang.livekit.rtc.audio.AudioFilter;
-import io.github.kongweiguang.livekit.rtc.audio.AudioMixer;
-import io.github.kongweiguang.livekit.rtc.audio.AudioProcessingModule;
-import io.github.kongweiguang.livekit.rtc.audio.AudioResampler;
-import io.github.kongweiguang.livekit.rtc.audio.AudioResamplerQuality;
-import io.github.kongweiguang.livekit.rtc.audio.AudioSource;
-import io.github.kongweiguang.livekit.rtc.audio.AudioStream;
-import io.github.kongweiguang.livekit.rtc.audio.FrameProcessor;
-import io.github.kongweiguang.livekit.rtc.audio.NoiseCancellationOptions;
-import io.github.kongweiguang.livekit.rtc.data.ByteStreamHandler;
-import io.github.kongweiguang.livekit.rtc.data.ByteStreamInfo;
-import io.github.kongweiguang.livekit.rtc.data.ByteStreamReader;
-import io.github.kongweiguang.livekit.rtc.data.ByteStreamWriter;
-import io.github.kongweiguang.livekit.rtc.data.DataPacket;
-import io.github.kongweiguang.livekit.rtc.data.DataPacketKind;
-import io.github.kongweiguang.livekit.rtc.data.DataPublishOptions;
-import io.github.kongweiguang.livekit.rtc.data.DataTrackFrame;
-import io.github.kongweiguang.livekit.rtc.data.DataTrackInfo;
-import io.github.kongweiguang.livekit.rtc.data.DataTrackStream;
-import io.github.kongweiguang.livekit.rtc.data.LocalDataTrack;
-import io.github.kongweiguang.livekit.rtc.data.PushFrameException;
-import io.github.kongweiguang.livekit.rtc.data.RemoteDataTrack;
-import io.github.kongweiguang.livekit.rtc.data.SubscribeDataTrackException;
-import io.github.kongweiguang.livekit.rtc.data.SendFileOptions;
-import io.github.kongweiguang.livekit.rtc.data.SendTextOptions;
-import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
-import io.github.kongweiguang.livekit.rtc.data.StreamBytesOptions;
-import io.github.kongweiguang.livekit.rtc.data.StreamException;
-import io.github.kongweiguang.livekit.rtc.data.StreamTextOptions;
-import io.github.kongweiguang.livekit.rtc.data.TextStreamHandler;
-import io.github.kongweiguang.livekit.rtc.data.TextStreamInfo;
-import io.github.kongweiguang.livekit.rtc.data.TextStreamReader;
-import io.github.kongweiguang.livekit.rtc.data.TextStreamWriter;
-import io.github.kongweiguang.livekit.rtc.data.Transcription;
-import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
-import io.github.kongweiguang.livekit.rtc.e2ee.E2EEManager;
-import io.github.kongweiguang.livekit.rtc.e2ee.E2EEOptions;
-import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionState;
-import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionType;
-import io.github.kongweiguang.livekit.rtc.e2ee.FrameCryptor;
-import io.github.kongweiguang.livekit.rtc.e2ee.KeyDerivationFunction;
-import io.github.kongweiguang.livekit.rtc.e2ee.KeyProvider;
-import io.github.kongweiguang.livekit.rtc.e2ee.KeyProviderOptions;
-import io.github.kongweiguang.livekit.rtc.rpc.RpcCallInfo;
-import io.github.kongweiguang.livekit.rtc.rpc.RpcError;
-import io.github.kongweiguang.livekit.rtc.rpc.RpcHandler;
-import io.github.kongweiguang.livekit.rtc.rpc.RpcInterceptor;
-import io.github.kongweiguang.livekit.rtc.rpc.RpcInvocationData;
-import io.github.kongweiguang.livekit.rtc.stats.RtcStats;
-import io.github.kongweiguang.livekit.rtc.stats.RtcStatsReport;
-import io.github.kongweiguang.livekit.rtc.stats.RtcStatsType;
-import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
-import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
-import io.github.kongweiguang.livekit.rtc.participant.Participant;
-import io.github.kongweiguang.livekit.rtc.participant.ParticipantKind;
-import io.github.kongweiguang.livekit.rtc.participant.ParticipantKindDetail;
-import io.github.kongweiguang.livekit.rtc.participant.ParticipantSnapshot;
-import io.github.kongweiguang.livekit.rtc.participant.ParticipantState;
-import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
-import io.github.kongweiguang.livekit.rtc.track.AudioEncoding;
-import io.github.kongweiguang.livekit.rtc.track.AudioTrackFeature;
-import io.github.kongweiguang.livekit.rtc.track.DegradationPreference;
-import io.github.kongweiguang.livekit.rtc.track.FrameMetadataFeature;
-import io.github.kongweiguang.livekit.rtc.track.LocalAudioTrack;
-import io.github.kongweiguang.livekit.rtc.track.LocalTrack;
-import io.github.kongweiguang.livekit.rtc.track.LocalTrackPublication;
-import io.github.kongweiguang.livekit.rtc.track.LocalVideoTrack;
-import io.github.kongweiguang.livekit.rtc.track.ParticipantTrackPermission;
-import io.github.kongweiguang.livekit.rtc.track.RemoteAudioTrack;
-import io.github.kongweiguang.livekit.rtc.track.RemoteTrack;
-import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
-import io.github.kongweiguang.livekit.rtc.track.RemoteVideoTrack;
-import io.github.kongweiguang.livekit.rtc.track.StreamState;
-import io.github.kongweiguang.livekit.rtc.track.Track;
-import io.github.kongweiguang.livekit.rtc.track.TrackKind;
-import io.github.kongweiguang.livekit.rtc.track.TrackPublication;
-import io.github.kongweiguang.livekit.rtc.track.TrackPublicationSnapshot;
-import io.github.kongweiguang.livekit.rtc.track.TrackPublishOptions;
-import io.github.kongweiguang.livekit.rtc.track.TrackSnapshot;
-import io.github.kongweiguang.livekit.rtc.track.TrackSource;
-import io.github.kongweiguang.livekit.rtc.track.VideoCodec;
-import io.github.kongweiguang.livekit.rtc.track.VideoEncoderBackend;
-import io.github.kongweiguang.livekit.rtc.track.VideoEncoding;
-import io.github.kongweiguang.livekit.rtc.track.VideoQuality;
-import io.github.kongweiguang.livekit.rtc.video.AVSynchronizer;
-import io.github.kongweiguang.livekit.rtc.video.EncodedFrameType;
-import io.github.kongweiguang.livekit.rtc.video.EncodedRateControl;
-import io.github.kongweiguang.livekit.rtc.video.EncodedVideoFrame;
-import io.github.kongweiguang.livekit.rtc.video.EncodedVideoSource;
-import io.github.kongweiguang.livekit.rtc.video.EncodedVideoSourceFeedback;
-import io.github.kongweiguang.livekit.rtc.video.FrameMetadata;
-import io.github.kongweiguang.livekit.rtc.video.VideoBufferType;
-import io.github.kongweiguang.livekit.rtc.video.VideoFrame;
-import io.github.kongweiguang.livekit.rtc.video.VideoFrameEvent;
-import io.github.kongweiguang.livekit.rtc.video.VideoRotation;
-import io.github.kongweiguang.livekit.rtc.video.VideoSource;
-import io.github.kongweiguang.livekit.rtc.video.VideoStream;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Type;
-import java.util.Arrays;
+import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 
-/** Guards public API signatures against protobuf/JNA/internal type leakage. */
+/**
+ * Guards the public API surface and architecture boundaries at release time.
+ *
+ * <p>Every compiled public class under {@code target/classes} (excluding
+ * {@code internal/}) is discovered dynamically instead of relying on a
+ * hand-maintained allow-list, so newly added public types cannot silently leak
+ * internal, protobuf or JNA types. A bytecode scan additionally proves that no
+ * class outside {@code internal.ffi} references JNA, and a source scan keeps
+ * the mandatory author header on every hand-written main source file.
+ */
 class PublicApiHygieneTest {
 
-    private static final List<Class<?>> PUBLIC_CLASSES = List.of(
-            Room.class,
-            RoomOptions.class,
-            RoomListener.class,
-            RoomOptionsExtension.class,
-            RtcConfiguration.class,
-            ConnectionState.class,
-            DisconnectReason.class,
-            LiveKitException.class,
-            ConnectException.class,
-            FfiException.class,
-            FfiPanicException.class,
-            LiveKitRtc.class,
-            SimulateScenarioKind.class,
-            IceServer.class,
-            ContinualGatheringPolicy.class,
-            IceTransportType.class,
-            PanicHandler.class,
-            DataStreamOptions.class,
-            Participant.class,
-            LocalParticipant.class,
-            RemoteParticipant.class,
-            ParticipantKind.class,
-            ParticipantKindDetail.class,
-            ParticipantState.class,
-            ConnectionQuality.class,
-            ParticipantSnapshot.class,
-            Track.class,
-            LocalTrack.class,
-            LocalAudioTrack.class,
-            LocalVideoTrack.class,
-            RemoteTrack.class,
-            RemoteAudioTrack.class,
-            RemoteVideoTrack.class,
-            TrackPublication.class,
-            LocalTrackPublication.class,
-            RemoteTrackPublication.class,
-            TrackKind.class,
-            TrackSource.class,
-            StreamState.class,
-            VideoQuality.class,
-            AudioTrackFeature.class,
-            FrameMetadataFeature.class,
-            VideoCodec.class,
-            VideoEncoderBackend.class,
-            DegradationPreference.class,
-            VideoEncoding.class,
-            AudioEncoding.class,
-            TrackPublishOptions.class,
-            ParticipantTrackPermission.class,
-            TrackSnapshot.class,
-            TrackPublicationSnapshot.class,
-            DataPacket.class,
-            DataPacketKind.class,
-            DataPublishOptions.class,
-            AudioFrame.class,
-            AudioFrameEvent.class,
-            NoiseCancellationOptions.class,
-            AudioSource.class,
-            AudioStream.class,
-            AudioStream.Options.class,
-            AudioProcessingModule.class,
-            AudioFilter.class,
-            FrameProcessor.class,
-            AudioResampler.class,
-            AudioResamplerQuality.class,
-            AudioMixer.class,
-            VideoBufferType.class,
-            VideoRotation.class,
-            EncodedFrameType.class,
-            FrameMetadata.class,
-            VideoFrame.class,
-            VideoFrameEvent.class,
-            VideoSource.class,
-            VideoStream.class,
-            VideoStream.Options.class,
-            EncodedVideoFrame.class,
-            EncodedRateControl.class,
-            EncodedVideoSourceFeedback.class,
-            EncodedVideoSource.class,
-            AVSynchronizer.class,
-            StreamException.class,
-            DataTrackInfo.class,
-            DataTrackFrame.class,
-            PushFrameException.class,
-            SubscribeDataTrackException.class,
-            LocalDataTrack.class,
-            RemoteDataTrack.class,
-            DataTrackStream.class,
-            DataTrackStream.Options.class,
-            DataTrackStream.Options.Builder.class,
-            E2EEManager.class,
-            E2EEOptions.class,
-            KeyProvider.class,
-            KeyProviderOptions.class,
-            KeyProviderOptions.Builder.class,
-            FrameCryptor.class,
-            EncryptionType.class,
-            EncryptionState.class,
-            KeyDerivationFunction.class,
-            RtcStats.class,
-            RtcStatsReport.class,
-            RtcStatsType.class,
-            TextStreamInfo.class,
-            ByteStreamInfo.class,
-            TextStreamHandler.class,
-            ByteStreamHandler.class,
-            TextStreamReader.class,
-            ByteStreamReader.class,
-            TextStreamWriter.class,
-            ByteStreamWriter.class,
-            SendTextOptions.class,
-            SendTextOptions.Builder.class,
-            StreamTextOptions.class,
-            StreamTextOptions.Builder.class,
-            SendFileOptions.class,
-            SendFileOptions.Builder.class,
-            StreamBytesOptions.class,
-            StreamBytesOptions.Builder.class,
-            TranscriptionSegment.class,
-            Transcription.class,
-            SipDTMF.class,
-            RpcError.class,
-            RpcError.ErrorCode.class,
-            RpcInvocationData.class,
-            RpcCallInfo.class,
-            RpcHandler.class,
-            RpcInterceptor.class,
-            Room.TranscriptionCallback.class);
+    private static final String BASE_PACKAGE = "io.github.kongweiguang.livekit.rtc";
+    private static final String INTERNAL_PREFIX = "io/github/kongweiguang/livekit/rtc/internal/";
+    private static final String FFI_PACKAGE_PREFIX =
+            "io/github/kongweiguang/livekit/rtc/internal/ffi/";
 
     @Test
-    void publicSignaturesNeverExposeInternalProtobufOrJnaTypes() {
-        for (Class<?> type : PUBLIC_CLASSES) {
-            assertThat(type.getPackageName())
-                    .startsWith("io.github.kongweiguang.livekit.rtc");
-            assertThat(type.getPackageName())
-                    .doesNotStartWith("io.github.kongweiguang.livekit.rtc.internal");
+    void publicSignaturesNeverExposeInternalProtobufOrJnaTypes() throws Exception {
+        List<Class<?>> publicClasses = discoverPublicClasses();
+        assertThat(publicClasses)
+                .as("dynamically discovered compiled public API classes")
+                .contains(Room.class, LiveKitRtc.class, RoomListener.class)
+                .hasSizeGreaterThan(50);
+
+        for (Class<?> type : publicClasses) {
+            assertThat(type.getPackageName()).startsWith(BASE_PACKAGE);
+            assertThat(type.getPackageName()).doesNotStartWith(BASE_PACKAGE + ".internal");
             for (Constructor<?> constructor : type.getConstructors()) {
                 assertClean("constructor " + constructor, constructor.getGenericParameterTypes());
                 assertClean("constructor throws " + constructor,
@@ -277,8 +73,75 @@ class PublicApiHygieneTest {
     }
 
     @Test
+    void jnaReferencesOnlyExistInsideIsolatedFfiPackage() throws Exception {
+        Path classesDir = classesDirectory();
+        List<String> violations = new ArrayList<>();
+        for (Path classFile : classFiles(classesDir)) {
+            String relative = classesDir.relativize(classFile).toString().replace('\\', '/');
+            if (relative.startsWith(FFI_PACKAGE_PREFIX)) {
+                continue;
+            }
+            String bytecode = new String(Files.readAllBytes(classFile), StandardCharsets.ISO_8859_1);
+            if (bytecode.contains("com/sun/jna/") || bytecode.contains("com.sun.jna.")) {
+                violations.add(relative);
+            }
+        }
+        assertThat(violations)
+                .as("classes outside internal.ffi must not reference JNA")
+                .isEmpty();
+
+        Path reactorRoot = reactorRoot();
+        Path exampleClasses = reactorRoot.resolve("livekit-rtc-examples/target/classes");
+        if (Files.isDirectory(exampleClasses)) {
+            List<String> exampleViolations = new ArrayList<>();
+            for (Path classFile : classFiles(exampleClasses)) {
+                String bytecode = new String(
+                        Files.readAllBytes(classFile), StandardCharsets.ISO_8859_1);
+                if (bytecode.contains("com/sun/jna/") || bytecode.contains("com.sun.jna.")) {
+                    exampleViolations.add(
+                            exampleClasses.relativize(classFile).toString().replace('\\', '/'));
+                }
+            }
+            assertThat(exampleViolations)
+                    .as("example classes must not reference JNA")
+                    .isEmpty();
+        }
+    }
+
+    @Test
+    void allHandWrittenMainJavaSourcesDeclareAuthor() throws Exception {
+        Path moduleDir = moduleDirectory();
+        Path reactorRoot = reactorRoot();
+        List<Path> sourceRoots = List.of(
+                moduleDir.resolve("src/main/java"),
+                reactorRoot.resolve("livekit-rtc-examples/src/main/java"));
+
+        List<String> missingAuthor = new ArrayList<>();
+        int scanned = 0;
+        for (Path sourceRoot : sourceRoots) {
+            assertThat(sourceRoot).as("main source root").isDirectory();
+            try (Stream<Path> walk = Files.walk(sourceRoot)) {
+                for (Path source : walk.filter(Files::isRegularFile)
+                        .filter(path -> path.toString().endsWith(".java"))
+                        .sorted()
+                        .toList()) {
+                    scanned++;
+                    String sourceText = Files.readString(source, StandardCharsets.UTF_8);
+                    if (!sourceText.contains("@author kongweiguang")) {
+                        missingAuthor.add(reactorRoot.relativize(source).toString());
+                    }
+                }
+            }
+        }
+        assertThat(scanned).as("scanned hand-written Java sources").isPositive();
+        assertThat(missingAuthor)
+                .as("hand-written Java sources missing @author kongweiguang")
+                .isEmpty();
+    }
+
+    @Test
     void roomDoesNotExposeInternalHooksAsPublicMethods() throws Exception {
-        List<String> publicMethodNames = Arrays.stream(Room.class.getMethods())
+        List<String> publicMethodNames = java.util.Arrays.stream(Room.class.getMethods())
                 .map(Method::getName)
                 .toList();
         assertThat(publicMethodNames)
@@ -287,6 +150,77 @@ class PublicApiHygieneTest {
                 .isTrue();
         assertThat(Modifier.isPublic(Room.class.getMethod("remoteParticipants").getModifiers()))
                 .isTrue();
+    }
+
+    private static List<Class<?>> discoverPublicClasses() throws Exception {
+        Path classesDir = classesDirectory();
+        ClassLoader classLoader = PublicApiHygieneTest.class.getClassLoader();
+        List<Class<?>> publicClasses = new ArrayList<>();
+        for (Path classFile : classFiles(classesDir)) {
+            String relative = classesDir.relativize(classFile).toString().replace('\\', '/');
+            if (!relative.startsWith("io/github/kongweiguang/livekit/rtc/")) {
+                continue;
+            }
+            if (relative.startsWith(INTERNAL_PREFIX)) {
+                continue;
+            }
+            String binaryName = relative.substring(0, relative.length() - ".class".length())
+                    .replace('/', '.');
+            if (binaryName.endsWith("package-info") || binaryName.endsWith("module-info")) {
+                continue;
+            }
+            Class<?> type = Class.forName(binaryName, false, classLoader);
+            if (Modifier.isPublic(type.getModifiers())) {
+                publicClasses.add(type);
+            }
+        }
+        publicClasses.sort(Comparator.comparing(Class::getName));
+        return publicClasses;
+    }
+
+    private static List<Path> classFiles(Path root) throws IOException {
+        try (Stream<Path> walk = Files.walk(root)) {
+            return walk.filter(Files::isRegularFile)
+                    .filter(path -> path.toString().endsWith(".class"))
+                    .sorted()
+                    .toList();
+        }
+    }
+
+    private static Path classesDirectory() {
+        Path codeSource = codeSourcePath();
+        Path targetDir = codeSource.getParent();
+        Path candidate = targetDir.resolve("classes");
+        if (Files.isDirectory(candidate)) {
+            return candidate;
+        }
+        Path fallback = Path.of("target/classes").toAbsolutePath().normalize();
+        if (Files.isDirectory(fallback)) {
+            return fallback;
+        }
+        throw new IllegalStateException(
+                "Compiled classes directory not found at " + candidate + " or " + fallback);
+    }
+
+    private static Path moduleDirectory() {
+        Path codeSource = codeSourcePath();
+        Path targetDir = codeSource.getParent();
+        return targetDir.getParent();
+    }
+
+    private static Path reactorRoot() {
+        return moduleDirectory().getParent();
+    }
+
+    private static Path codeSourcePath() {
+        try {
+            return Path.of(PublicApiHygieneTest.class.getProtectionDomain()
+                    .getCodeSource()
+                    .getLocation()
+                    .toURI());
+        } catch (URISyntaxException e) {
+            throw new IllegalStateException("Failed to resolve test code source path", e);
+        }
     }
 
     private static void assertClean(String location, Type[] types) {

@@ -178,6 +178,24 @@ class FfiHandleTest {
         assertThat(transport.drops).isEmpty();
     }
 
+    @Test
+    void registryLiveCountExcludesTerminalHandles() {
+        RecordingTransport transport = new RecordingTransport();
+        FfiHandleRegistry registry = new FfiHandleRegistry();
+        FfiHandle closed = new FfiHandle(21L, transport, registry);
+        FfiHandle consumed = new FfiHandle(22L, transport, registry);
+        FfiHandle owned = new FfiHandle(23L, transport, registry);
+
+        closed.close();
+        consumed.markConsumed();
+
+        assertThat(registry.liveCount()).isEqualTo(1);
+        assertThat(registry.liveHandles()).containsExactly(owned);
+        assertThat(transport.drops).containsExactly(21L);
+        owned.close();
+        assertThat(registry.liveCount()).isZero();
+    }
+
     private static void createAndForgetHandle(FfiTransport transport) {
         FfiHandle handle = new FfiHandle(1234L, transport);
         assertThat(handle.isOwned()).isTrue();

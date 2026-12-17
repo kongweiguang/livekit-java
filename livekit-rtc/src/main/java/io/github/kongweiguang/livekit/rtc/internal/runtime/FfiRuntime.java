@@ -183,6 +183,24 @@ public final class FfiRuntime {
         }
     }
 
+    /**
+     * Live owned-handle count of the process singleton without lazily
+     * initializing the native runtime. Used by release-level resource audits.
+     */
+    public static int liveHandleCountOfSingleton() {
+        FfiRuntime current = singleton;
+        return current == null ? 0 : current.liveHandleCount();
+    }
+
+    /**
+     * Pending async-operation count of the process singleton without lazily
+     * initializing the native runtime.
+     */
+    public static int pendingOperationCountOfSingleton() {
+        FfiRuntime current = singleton;
+        return current == null ? 0 : current.pendingOperationCount();
+    }
+
     /** Installs the default panic handler; {@code null} restores SLF4J logging. */
     public static void setDefaultPanicHandler(PanicHandler handler) {
         PanicHandler effective = handler != null ? handler : DEFAULT_PANIC_HANDLER;
@@ -995,7 +1013,7 @@ public final class FfiRuntime {
         return pendingOperations.size();
     }
 
-    int liveHandleCount() {
+    public int liveHandleCount() {
         return handleRegistry.liveCount();
     }
 

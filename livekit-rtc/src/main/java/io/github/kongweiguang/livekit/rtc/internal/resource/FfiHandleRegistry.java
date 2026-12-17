@@ -5,6 +5,7 @@ package io.github.kongweiguang.livekit.rtc.internal.resource;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.WeakHashMap;
 
@@ -48,17 +49,41 @@ public final class FfiHandleRegistry {
         }
     }
 
-    /** Number of still strongly-reachable handles tracked by this registry. */
+    /**
+     * Number of still-owned handles tracked by this registry. Terminal
+     * handles (closed, consumed or invalidated) are excluded and pruned here
+     * so the count reflects live native resources rather than weak map size.
+     */
     public int liveCount() {
         synchronized (liveHandles) {
-            return liveHandles.size();
+            int live = 0;
+            Iterator<FfiHandle> iterator = liveHandles.keySet().iterator();
+            while (iterator.hasNext()) {
+                FfiHandle handle = iterator.next();
+                if (handle == null || !handle.isOwned()) {
+                    iterator.remove();
+                } else {
+                    live++;
+                }
+            }
+            return live;
         }
     }
 
     /** Unmodifiable view used by diagnostics/tests; does not retain handles. */
     public List<FfiHandle> liveHandles() {
         synchronized (liveHandles) {
-            return Collections.unmodifiableList(new ArrayList<>(liveHandles.keySet()));
+            List<FfiHandle> live = new ArrayList<>();
+            Iterator<FfiHandle> iterator = liveHandles.keySet().iterator();
+            while (iterator.hasNext()) {
+                FfiHandle handle = iterator.next();
+                if (handle == null || !handle.isOwned()) {
+                    iterator.remove();
+                } else {
+                    live.add(handle);
+                }
+            }
+            return Collections.unmodifiableList(live);
         }
     }
 }

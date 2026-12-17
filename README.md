@@ -1,0 +1,444 @@
+<!-- @author kongweiguang -->
+
+# livekit-java
+
+Minimal, production-ready Java realtime SDK for LiveKit.
+
+`livekit-java` talks directly to the official Rust `livekit-ffi` v0.18.0 library (`livekit/rust-sdks` @ `505e01af`) through a small isolated JNA bridge. It requires **JDK 21** with **no `--enable-preview`** flags, has **zero Python sidecar**, and keeps its core dependency tree to `jna`, `protobuf-java` and `slf4j-api`.
+
+## Architecture
+
+Public API lives under `io.github.kongweiguang.livekit.rtc` (`participant`, `track`, `audio`, `video`, `data`, `rpc`, `e2ee`, `stats`). All generated protobuf types, JNA bindings, the runtime state machine and handle ownership code live under `io.github.kongweiguang.livekit.rtc.internal.*` and never appear in public signatures.
+
+- **Isolated native bridge** — only `internal.ffi` imports `com.sun.jna`; the exact C ABI (`livekit_ffi_initialize`, `livekit_ffi_request`, `livekit_ffi_drop_handle`, `livekit_ffi_dispose`) is exposed behind `FfiTransport`.
+- **Process-wide runtime** — `FfiRuntime` is a `NEW → RUNNING → CLOSING → CLOSED` state machine with a terminal `FAILED` state for native panics. Panics fail in-flight operations and invoke an optional handler; they never call `System.exit()`.
+- **Deterministic callback lanes** — Rust callbacks only copy bytes and classify events. Control/room events run on one ordered dispatcher, media frames use bounded per-stream queues, and user listeners/continuations run on a separate application executor.
+- **Safe ownership** — every `FfiOwnedHandle` is wrapped in a 4-state handle (`OWNED → CLOSED | CONSUMED | INVALIDATED`) with Cleaner fallback and borrow coordination. Closing a `Room` never disposes the process-wide runtime.
+
+## Maven Coordinates
+
+```xml
+<dependency>
+  <groupId>io.github.kongweiguang</groupId>
+  <artifactId>livekit-rtc</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+</dependency>
+
+<!-- Add exactly one platform classifier for your target OS/architecture. -->
+<dependency>
+  <groupId>io.github.kongweiguang</groupId>
+  <artifactId>livekit-rtc-natives</artifactId>
+  <version>0.1.0-SNAPSHOT</version>
+  <classifier>windows-x86_64</classifier>
+</dependency>
+```
+
+Supported native classifiers:
+
+| Platform | Classifier | Library resource |
+| --- | --- | --- |
+| Windows x64 | `windows-x86_64` | `META-INF/livekit-ffi/windows-x86_64/livekit_ffi.dll` |
+| Linux x64 | `linux-x86_64` | `META-INF/livekit-ffi/linux-x86_64/liblivekit_ffi.so` |
+| Linux arm64 | `linux-aarch64` | `META-INF/livekit-ffi/linux-aarch64/liblivekit_ffi.so` |
+| macOS Apple Silicon | `macos-arm64` | `META-INF/livekit-ffi/macos-arm64/liblivekit_ffi.dylib` |
+| macOS Intel | `macos-x86_64` | `META-INF/livekit-ffi/macos-x86_64/liblivekit_ffi.dylib` |
+
+Native library resolution precedence:
+
+1. JVM property `-Dlivekit.ffi.path=/absolute/path/to/livekit_ffi.dll` (or `.so` / `.dylib`)
+2. Environment variable `LIVEKIT_LIB_PATH=/absolute/path/to/library`
+3. Classpath resource from the `livekit-rtc-natives:<classifier>` JAR, extracted atomically to
+   `${java.io.tmpdir}/livekit-ffi-cache/0.18.0/<classifier>/<sha256>/` with cross-JVM file locking
+
+## Quickstart
+
+Connect to a room and listen to lifecycle events:
+
+```java
+import io.github.kongweiguang.livekit.rtc.ConnectionState;
+import io.github.kongweiguang.livekit.rtc.LiveKitRtc;
+import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.RoomListener;
+import java.util.concurrent.TimeUnit;
+
+try (Room room = new Room()) {
+    room.addListener(new RoomListener() {
+        @Override
+        public void onConnected(Room r) {
+            System.out.println("Connected to " + r.name() + " sid=" + r.sid().join());
+        }
+
+        @Override
+        public void onReconnecting(Room r) {
+            System.out.println("Reconnecting...");
+        }
+
+        @Override
+        public void onReconnected(Room r) {
+            System.out.println("Reconnected");
+        }
+
+        @Override
+        public void onDisconnected(Room r, io.github.kongweiguang.livekit.rtc.DisconnectReason reason) {
+            System.out.println("Disconnected: " + reason);
+        }
+
+        @Override
+        public void onConnectionStateChanged(Room r, ConnectionState state) {
+            System.out.println("State: " + state);
+        }
+    });
+
+    room.connect("ws://localhost:7880", token).get(15, TimeUnit.SECONDS);
+
+    // Lambda subscriptions return an AutoCloseable to cancel a single listener.
+    AutoCloseable subscription = room.onParticipantConnected(participant ->
+            System.out.println("Joined: " + participant.identity()));
+    subscription.close();
+} finally {
+    LiveKitRtc.shutdown();
+}
+```
+
+### Realtime Audio
+
+Push 48 kHz mono PCM from `AudioSource` + `LocalAudioTrack`, pull remote PCM through `AudioStream`, then combine and export a WAV:
+
+```java
+import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.RoomListener;
+import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
+import io.github.kongweiguang.livekit.rtc.audio.AudioSource;
+import io.github.kongweiguang.livekit.rtc.audio.AudioStream;
+import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
+import io.github.kongweiguang.livekit.rtc.track.LocalAudioTrack;
+import io.github.kongweiguang.livekit.rtc.track.RemoteAudioTrack;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrack;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+int sampleRate = 48_000;
+int channels = 1;
+
+// Publisher side
+AudioSource source = new AudioSource(sampleRate, channels, 2_000);
+try (Room room = new Room()) {
+    room.connect(url, publisherToken).get(15, TimeUnit.SECONDS);
+    LocalAudioTrack track = LocalAudioTrack.createAudioTrack("mic", source);
+    room.localParticipant().publishTrack(track).get(15, TimeUnit.SECONDS);
+
+    short[] pcm = new short[960]; // 20 ms @ 48 kHz mono
+    for (int i = 0; i < pcm.length; i++) {
+        pcm[i] = (short) Math.round(0.3 * Short.MAX_VALUE
+                * Math.sin(2.0 * Math.PI * 440.0 * i / sampleRate));
+    }
+    source.captureFrame(AudioFrame.fromPcm16(pcm, sampleRate, channels))
+            .get(5, TimeUnit.SECONDS);
+    source.waitForPlayout().get(5, TimeUnit.SECONDS);
+} finally {
+    source.close();
+}
+
+// Subscriber side
+try (Room room = new Room()) {
+    room.addListener(new RoomListener() {
+        @Override
+        public void onTrackSubscribed(
+                Room r, RemoteTrack remoteTrack,
+                RemoteTrackPublication publication, RemoteParticipant participant) {
+            if (remoteTrack instanceof RemoteAudioTrack audioTrack) {
+                AudioStream stream = AudioStream.fromTrack(audioTrack,
+                        AudioStream.Options.builder()
+                                .sampleRate(sampleRate)
+                                .numChannels(channels)
+                                .build());
+                try (stream) {
+                    List<AudioFrame> frames = new ArrayList<>();
+                    // Pull frames with pollFrame/nextFrame, iterate, or use stream.onFrame(...)
+                    while (frames.size() < 100) {
+                        stream.pollFrame(Duration.ofMillis(100))
+                                .ifPresent(event -> frames.add(event.frame()));
+                    }
+                    AudioFrame combined = AudioFrame.combine(frames);
+                    byte[] wavBytes = combined.toWavBytes();
+                    combined.writeWav(Path.of("received.wav"));
+                }
+            }
+        }
+    });
+    room.connect(url, subscriberToken).get(15, TimeUnit.SECONDS);
+}
+```
+
+### Realtime Video
+
+Capture packed RGBA frames with `VideoSource` + `LocalVideoTrack`, decode remote frames with `VideoStream`, and convert pixel layouts with `VideoFrame.convert(...)`:
+
+```java
+import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.RoomListener;
+import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
+import io.github.kongweiguang.livekit.rtc.track.LocalVideoTrack;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrack;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
+import io.github.kongweiguang.livekit.rtc.track.RemoteVideoTrack;
+import io.github.kongweiguang.livekit.rtc.track.TrackPublishOptions;
+import io.github.kongweiguang.livekit.rtc.track.TrackSource;
+import io.github.kongweiguang.livekit.rtc.track.VideoCodec;
+import io.github.kongweiguang.livekit.rtc.video.VideoBufferType;
+import io.github.kongweiguang.livekit.rtc.video.VideoFrame;
+import io.github.kongweiguang.livekit.rtc.video.VideoRotation;
+import io.github.kongweiguang.livekit.rtc.video.VideoSource;
+import io.github.kongweiguang.livekit.rtc.video.VideoStream;
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+
+int width = 320;
+int height = 240;
+byte[] rgba = new byte[width * height * 4];
+// Fill RGBA pixels, e.g. solid green:
+for (int i = 0; i < rgba.length; i += 4) {
+    rgba[i + 1] = (byte) 255;
+    rgba[i + 3] = (byte) 255;
+}
+VideoFrame frame = new VideoFrame(width, height, VideoBufferType.RGBA, rgba);
+
+try (VideoSource source = new VideoSource(width, height);
+     Room room = new Room()) {
+    room.connect(url, publisherToken).get(15, TimeUnit.SECONDS);
+    LocalVideoTrack track = LocalVideoTrack.createVideoTrack("camera", source);
+    room.localParticipant().publishTrack(track, TrackPublishOptions.builder()
+            .source(TrackSource.CAMERA)
+            .videoCodec(VideoCodec.VP8)
+            .simulcast(false)
+            .build()).get(15, TimeUnit.SECONDS);
+
+    source.captureFrame(frame, 0L, VideoRotation.ROTATION_0);
+}
+
+try (Room room = new Room()) {
+    room.addListener(new RoomListener() {
+        @Override
+        public void onTrackSubscribed(
+                Room r, RemoteTrack remoteTrack,
+                RemoteTrackPublication publication, RemoteParticipant participant) {
+            if (remoteTrack instanceof RemoteVideoTrack videoTrack) {
+                try (VideoStream stream = VideoStream.fromTrack(videoTrack,
+                        VideoStream.Options.builder()
+                                .format(VideoBufferType.RGBA)
+                                .build())) {
+                    stream.onFrame(event -> {
+                        VideoFrame decoded = event.frame();
+                        VideoFrame i420 = decoded.convert(VideoBufferType.I420);
+                        System.out.println("Frame " + i420.width() + "x" + i420.height());
+                    });
+                    // Or pull: stream.pollFrame(Duration.ofMillis(200))
+                    stream.pollFrame(Duration.ofMillis(200)).ifPresent(event -> {
+                        VideoFrame converted = event.frame().convert(VideoBufferType.BGRA, true);
+                        System.out.println(converted.type());
+                    });
+                }
+            }
+        }
+    });
+    room.connect(url, subscriberToken).get(15, TimeUnit.SECONDS);
+}
+```
+
+### Data Packets
+
+```java
+import io.github.kongweiguang.livekit.rtc.data.DataPacket;
+import io.github.kongweiguang.livekit.rtc.data.DataPacketKind;
+import io.github.kongweiguang.livekit.rtc.data.DataPublishOptions;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+room.onDataReceived(packet -> {
+    // packet.data() is a defensive copy; packet.topic()/kind()/participant() describe metadata
+    System.out.println("Data on " + packet.topic() + ": "
+            + new String(packet.data(), StandardCharsets.UTF_8));
+});
+
+room.localParticipant().publishData(
+        "hello".getBytes(StandardCharsets.UTF_8),
+        DataPublishOptions.builder()
+                .kind(DataPacketKind.RELIABLE)
+                .destinationIdentities(List.of("bob"))
+                .topic("chat")
+                .build())
+        .get(5, TimeUnit.SECONDS);
+```
+
+### Text and Byte Streams
+
+```java
+import io.github.kongweiguang.livekit.rtc.data.ByteStreamInfo;
+import io.github.kongweiguang.livekit.rtc.data.ByteStreamWriter;
+import io.github.kongweiguang.livekit.rtc.data.TextStreamInfo;
+import io.github.kongweiguang.livekit.rtc.data.TextStreamWriter;
+import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
+
+// Incoming streams are consumed by registered topic handlers.
+room.registerTextStreamHandler("chat", (reader, identity) ->
+        reader.readAll().thenAccept(text ->
+                System.out.println(identity + " sent: " + text)));
+
+room.registerByteStreamHandler("files", (reader, identity) ->
+        reader.writeToFile(Path.of("/tmp/downloads"), null)
+                .thenAccept(path -> System.out.println("Saved " + path)));
+
+// One-shot text / file
+TextStreamInfo textInfo = room.localParticipant()
+        .sendText("hello everyone", "chat").get(5, TimeUnit.SECONDS);
+ByteStreamInfo fileInfo = room.localParticipant()
+        .sendFile(Path.of("report.bin"), "files").get(5, TimeUnit.SECONDS);
+
+// Incremental writers
+TextStreamWriter textWriter = room.localParticipant()
+        .streamText("chat").get(5, TimeUnit.SECONDS);
+textWriter.write("chunk-1").get(5, TimeUnit.SECONDS);
+textWriter.write("chunk-2").get(5, TimeUnit.SECONDS);
+textWriter.closeAsync().get(5, TimeUnit.SECONDS);
+
+ByteStreamWriter byteWriter = room.localParticipant()
+        .streamBytes("report.bin", "files").get(5, TimeUnit.SECONDS);
+byteWriter.write(new byte[] {1, 2, 3, 4}).get(5, TimeUnit.SECONDS);
+byteWriter.closeAsync().get(5, TimeUnit.SECONDS);
+```
+
+### Bidirectional RPC
+
+```java
+import io.github.kongweiguang.livekit.rtc.rpc.RpcError;
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+
+// Handler on the callee side; throwing RpcError forwards code, message and data.
+room.localParticipant().registerRpcMethodSync("echo",
+        data -> "echo:" + data.payload());
+room.localParticipant().registerRpcMethodSync("fail", data -> {
+    throw new RpcError(1888, "custom-error-message", "custom-error-data");
+});
+
+// Optional outgoing interceptor can observe or rewrite calls.
+room.localParticipant().addRpcInterceptor((call, next) -> next.apply(call));
+
+// Caller side (any participant can register handlers and perform calls).
+String reply = room.localParticipant()
+        .performRpc("bob", "echo", "hello", Duration.ofSeconds(10))
+        .get(10, TimeUnit.SECONDS);
+```
+
+### E2EE and RTC Stats
+
+```java
+import io.github.kongweiguang.livekit.rtc.RoomOptions;
+import io.github.kongweiguang.livekit.rtc.e2ee.E2EEOptions;
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionType;
+import io.github.kongweiguang.livekit.rtc.e2ee.KeyProvider;
+import io.github.kongweiguang.livekit.rtc.e2ee.KeyProviderOptions;
+import io.github.kongweiguang.livekit.rtc.stats.RtcStats;
+import io.github.kongweiguang.livekit.rtc.stats.RtcStatsReport;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+byte[] sharedKey = "0123456789abcdef0123456789abcdef"
+        .getBytes(StandardCharsets.US_ASCII);
+RoomOptions encrypted = RoomOptions.builder()
+        .encryption(new E2EEOptions(
+                EncryptionType.GCM,
+                KeyProviderOptions.builder().sharedKey(sharedKey).build()))
+        .build();
+
+room.connect(url, token, encrypted).get(15, TimeUnit.SECONDS);
+
+// Every participant configures the same shared key (index 0 by default).
+KeyProvider keys = room.e2eeManager().keyProvider();
+keys.setSharedKey(sharedKey, 0);
+byte[] exported = keys.exportSharedKey(0);
+byte[] ratcheted = keys.ratchetSharedKey(0);
+
+// Session-wide stats and per-track stats
+RtcStatsReport report = room.getRtcStats().get(5, TimeUnit.SECONDS);
+List<RtcStats> publishers = report.publisherStats();
+List<RtcStats> subscribers = report.subscriberStats();
+
+// For a local or remote Track:
+// List<RtcStats> trackStats = track.getStats().get(5, TimeUnit.SECONDS);
+```
+
+## Runtime Lifecycle & Production Notes
+
+- **Use try-with-resources** for `Room`, `AudioSource`, `VideoSource`, `AudioStream`, `VideoStream`, `LocalDataTrack`, `RemoteDataTrack`, `DataTrackStream`, stream readers and stream writers. `Room.close()` is idempotent, disconnects if needed, and releases every room/participant/publication/track handle without touching the process-wide runtime.
+- **Panic handling** — install `LiveKitRtc.setPanicHandler(error -> ...)` to observe native FFI panics. Panics enter terminal `FAILED`, fail pending operations, stop active streams, and isolate exceptions thrown by the handler. The default handler logs via SLF4J at `ERROR`. Passing `null` restores the default.
+- **Graceful shutdown** — call `LiveKitRtc.shutdown()` after closing rooms/streams for deterministic native disposal. It is idempotent, safe if the runtime was never started, safe from any thread (teardown always runs on a dedicated lifecycle thread, never on a native callback thread), and also runs from a JVM shutdown hook.
+- **Threading** — room state transitions and listener callbacks are serialized per room on an application callback executor, never on the native Tokio callback thread or control dispatcher. Listener exceptions are isolated. Media frame callbacks are delivered in order; bounded queues drop oldest frames and immediately release their native handles.
+- **Logging** — the core depends only on `slf4j-api`; add your preferred binding (for example `logback-classic` or `slf4j-simple`) in the application.
+- **Native packaging** — ship `livekit-rtc` plus the matching `livekit-rtc-natives:<classifier>` JAR. No `--enable-preview` flags or manual native path configuration are required.
+
+## Building & Testing
+
+JDK 21 and the Maven Wrapper are all that is needed for offline unit tests:
+
+```powershell
+.\mvnw.cmd clean verify
+```
+
+```bash
+./mvnw clean verify
+```
+
+Offline `verify` runs all unit tests and native single-process ITs that can load the native library; WSL `livekit-server --dev` E2E tests are gated on `-Dlivekit.url` (or `LIVEKIT_URL`) and skip cleanly when it is absent.
+
+### FFI Native Library Download
+
+```powershell
+# Download, SHA-256 verify and cache the native library
+.\scripts\download-ffi.ps1
+
+# Also stage it into livekit-rtc-natives and build a platform-classified JAR
+.\scripts\download-ffi.ps1 -Stage
+.\mvnw.cmd package -DskipTests -Pnatives-windows-x86_64
+```
+
+```bash
+./scripts/download-ffi.sh --platform linux-x86_64
+./scripts/download-ffi.sh --platform linux-x86_64 --stage
+./mvnw package -DskipTests -Pnatives-linux-x86_64
+```
+
+### WSL LiveKit E2E Tests
+
+Start the dev server in WSL (`Ubuntu-22.04`), run the full verification with the FFI path and connection properties, and stop the server:
+
+```powershell
+.\scripts\start-wsl-livekit.ps1 -Action start
+
+.\mvnw.cmd clean verify `
+  "-Dlivekit.ffi.path=$PWD\.ffi-cache\0.18.0\windows-x86_64\livekit_ffi.dll" `
+  "-Dlivekit.url=ws://localhost:7880" `
+  "-Dlivekit.apiKey=devkey" `
+  "-Dlivekit.apiSecret=secret"
+
+.\scripts\start-wsl-livekit.ps1 -Action stop
+```
+
+Live ITs cover two-client room/data/E2EE flows, 440 Hz audio streaming, RGBA video streaming, data streams/RPC, plus the Phase 6 soak/reconnect stress test with `System.gc()` mid-stream and final live-handle/pending-operation zero auditing.
+
+### Packaged Consumer Verification
+
+Verify the packaged JARs in a fresh stock JDK 21 JVM with no `--enable-preview`, no `-Dlivekit.ffi.path` and no `LIVEKIT_LIB_PATH`:
+
+```powershell
+.\scripts\verify-packaged-consumer.ps1
+```
+
+The script stages the verified cached DLL, packages the full reactor with `-Pnatives-windows-x86_64`, compiles the smoke consumer against the packaged JARs, launches a child JVM whose classpath contains only `livekit-rtc`, `livekit-rtc-natives-...-windows-x86_64.jar` and the runtime dependencies, and asserts that the native library was extracted from the classified JAR. It always removes the staged `livekit-rtc-natives/src/main/resources` directory afterwards.

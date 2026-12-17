@@ -40,4 +40,14 @@ public final class LiveKitRtc {
     public static void shutdown() {
         FfiRuntime.shutdownSingleton();
     }
+
+    /** Package-private test seam: live owned native handles without lazy init. */
+    static int liveNativeHandleCount() {
+        return FfiRuntime.liveHandleCountOfSingleton();
+    }
+
+    /** Package-private test seam: pending async operations without lazy init. */
+    static int pendingNativeOperationCount() {
+        return FfiRuntime.pendingOperationCountOfSingleton();
+    }
 }
