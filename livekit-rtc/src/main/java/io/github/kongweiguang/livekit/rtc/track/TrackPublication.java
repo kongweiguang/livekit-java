@@ -4,6 +4,7 @@
 package io.github.kongweiguang.livekit.rtc.track;
 
 import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionType;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
@@ -31,6 +32,7 @@ public abstract class TrackPublication {
     private volatile int height;
     private volatile String mimeType;
     private volatile boolean muted;
+    private volatile EncryptionType encryptionType;
     private volatile List<AudioTrackFeature> audioFeatures;
     private volatile List<FrameMetadataFeature> frameMetadataFeatures;
     private volatile Track track;
@@ -49,6 +51,7 @@ public abstract class TrackPublication {
         this.height = snapshot.height();
         this.mimeType = snapshot.mimeType();
         this.muted = snapshot.muted();
+        this.encryptionType = snapshot.encryptionType();
         this.audioFeatures = snapshot.audioFeatures();
         this.frameMetadataFeatures = snapshot.frameMetadataFeatures();
     }
@@ -87,6 +90,11 @@ public abstract class TrackPublication {
 
     public boolean muted() {
         return muted;
+    }
+
+    /** End-to-end encryption scheme applied to this publication's media. */
+    public EncryptionType encryptionType() {
+        return encryptionType;
     }
 
     public List<AudioTrackFeature> audioFeatures() {
@@ -139,6 +147,7 @@ public abstract class TrackPublication {
         this.height = snapshot.height();
         this.mimeType = snapshot.mimeType();
         this.muted = snapshot.muted();
+        this.encryptionType = snapshot.encryptionType();
         this.audioFeatures = snapshot.audioFeatures();
         this.frameMetadataFeatures = snapshot.frameMetadataFeatures();
     }

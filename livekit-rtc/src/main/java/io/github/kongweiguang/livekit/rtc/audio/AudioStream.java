@@ -21,7 +21,11 @@ import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.MediaStreamQueue;
+import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
 import io.github.kongweiguang.livekit.rtc.participant.Participant;
+import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
+import io.github.kongweiguang.livekit.rtc.track.LocalTrackPublication;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
 import io.github.kongweiguang.livekit.rtc.track.Track;
 import io.github.kongweiguang.livekit.rtc.track.TrackSource;
 import java.time.Duration;
@@ -61,18 +65,25 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
             new CopyOnWriteArrayList<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile AutoCloseable roomResourceRegistration;
+    private final FrameProcessor<AudioFrame> frameProcessor;
+    private final boolean autoCloseFrameProcessor;
+    private volatile AutoCloseable processorContextRegistration;
 
     private AudioStream(
             FfiRuntime runtime,
             FfiHandle handle,
             AutoCloseable registration,
             MediaStreamQueue<AudioFrameEvent> queue,
-            Track track) {
+            Track track,
+            FrameProcessor<AudioFrame> frameProcessor,
+            boolean autoCloseFrameProcessor) {
         this.runtime = runtime;
         this.handle = handle;
         this.registration = registration;
         this.queue = queue;
         this.track = track;
+        this.frameProcessor = frameProcessor;
+        this.autoCloseFrameProcessor = autoCloseFrameProcessor;
         queue.setPushListener(this::notifyFrameListeners);
     }
 
@@ -86,7 +97,9 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
         Objects.requireNonNull(track, "track");
         Options effective = options == null ? Options.defaults() : options;
         FfiRuntime runtime = AudioInternals.trackRuntime(track);
-        StreamState state = new StreamState(runtime, effective.capacity());
+        FrameProcessor<AudioFrame> processor = effective.frameProcessor();
+        boolean autoClose = effective.resolveAutoCloseFrameProcessor(false);
+        StreamState state = new StreamState(runtime, effective.capacity(), processor);
         FfiRuntime.OpenedMediaStream opened = AudioInternals.withTrackHandle(
                 track,
                 trackHandle -> runtime.openMediaStream(
@@ -94,9 +107,12 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
                         newStreamHandleExtractor(),
                         state::handleEvent,
                         state::handleTerminalFailure));
-        AudioStream stream = adopt(runtime, opened, state.queue(), track);
+        AudioStream stream = adopt(runtime, opened, state.queue(), track, processor, autoClose);
         AudioInternals.registerTrackStream(track, stream);
         stream.registerRoomResource(track.attachedRoom());
+        if (processor != null) {
+            stream.bindProcessorToTrack(track);
+        }
         return stream;
     }
 
@@ -112,7 +128,9 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
         TrackSource effectiveSource = source == null ? TrackSource.UNKNOWN : source;
         Options effective = options == null ? Options.defaults() : options;
         FfiRuntime runtime = AudioInternals.participantRuntime(participant);
-        StreamState state = new StreamState(runtime, effective.capacity());
+        FrameProcessor<AudioFrame> processor = effective.frameProcessor();
+        boolean autoClose = effective.resolveAutoCloseFrameProcessor(true);
+        StreamState state = new StreamState(runtime, effective.capacity(), processor);
         FfiRuntime.OpenedMediaStream opened = AudioInternals.withParticipantHandle(
                 participant,
                 participantHandle -> runtime.openMediaStream(
@@ -121,7 +139,7 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
                                 .getStream().getHandle().getId(),
                         state::handleEvent,
                         state::handleTerminalFailure));
-        AudioStream stream = adopt(runtime, opened, state.queue(), null);
+        AudioStream stream = adopt(runtime, opened, state.queue(), null, processor, autoClose);
         stream.registerRoomResource(AudioInternals.participantRoom(participant));
         return stream;
     }
@@ -130,7 +148,9 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
             FfiRuntime runtime,
             FfiRuntime.OpenedMediaStream opened,
             MediaStreamQueue<AudioFrameEvent> queue,
-            Track track) {
+            Track track,
+            FrameProcessor<AudioFrame> processor,
+            boolean autoCloseFrameProcessor) {
         FfiHandle adopted;
         try {
             adopted = runtime.adoptHandle(opened.handleId());
@@ -140,7 +160,8 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
             throw e;
         }
         try {
-            return new AudioStream(runtime, adopted, opened.registration(), queue, track);
+            return new AudioStream(runtime, adopted, opened.registration(), queue, track,
+                    processor, autoCloseFrameProcessor);
         } catch (RuntimeException | Error e) {
             closeQuietly(opened.registration());
             adopted.close();
@@ -337,12 +358,113 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
             return;
         }
         queue.complete();
+        closeQuietly(processorContextRegistration);
         closeQuietly(registration);
         if (track != null) {
             AudioInternals.unregisterTrackStream(track, this);
         }
         closeQuietly(roomResourceRegistration);
         handle.close();
+        if (frameProcessor != null && autoCloseFrameProcessor) {
+            closeQuietly(frameProcessor);
+        }
+    }
+
+    /**
+     * Subscribes the processor to track room-context and credential changes so
+     * stream metadata and token refreshes propagate cleanly.
+     */
+    private void bindProcessorToTrack(Track attachedTrack) {
+        try {
+            this.processorContextRegistration = attachedTrack.addRoomContextListener(
+                    new Track.RoomContextListener() {
+                        @Override
+                        public void onRoomContextChanged(Room room) {
+                            FrameProcessor<AudioFrame> processor = frameProcessor;
+                            if (processor == null) {
+                                return;
+                            }
+                            if (room == null) {
+                                try {
+                                    processor.onStreamInfoCleared();
+                                } catch (Throwable t) {
+                                    LOGGER.warn("FrameProcessor onStreamInfoCleared failed", t);
+                                }
+                                try {
+                                    processor.onCredentialsCleared();
+                                } catch (Throwable t) {
+                                    LOGGER.warn(
+                                            "FrameProcessor onCredentialsCleared failed", t);
+                                }
+                                return;
+                            }
+                            String identity = "";
+                            String publicationSid = "";
+                            String trackSid = attachedTrack.sid();
+                            boolean found = false;
+                            for (RemoteParticipant remote
+                                    : room.remoteParticipants().values()) {
+                                for (RemoteTrackPublication publication
+                                        : remote.trackPublications().values()) {
+                                    if (publication.track() == attachedTrack
+                                            || (trackSid != null && !trackSid.isEmpty()
+                                                    && trackSid.equals(publication.sid()))) {
+                                        identity = remote.identity();
+                                        publicationSid = publication.sid();
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if (found) {
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                try {
+                                    if (room.isConnected()) {
+                                        LocalParticipant local = room.localParticipant();
+                                        for (LocalTrackPublication publication
+                                                : local.trackPublications().values()) {
+                                            if (publication.track() == attachedTrack
+                                                    || (trackSid != null
+                                                            && !trackSid.isEmpty()
+                                                            && trackSid.equals(
+                                                                    publication.sid()))) {
+                                                identity = local.identity();
+                                                publicationSid = publication.sid();
+                                                found = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } catch (RuntimeException ignored) {
+                                    // Room context is unavailable; fall back to empty ids.
+                                }
+                            }
+                            try {
+                                processor.onStreamInfoUpdated(
+                                        room.name(), identity, publicationSid);
+                            } catch (Throwable t) {
+                                LOGGER.warn("FrameProcessor onStreamInfoUpdated failed", t);
+                            }
+                        }
+
+                        @Override
+                        public void onCredentialsUpdated(String token, String url) {
+                            FrameProcessor<AudioFrame> processor = frameProcessor;
+                            if (processor == null) {
+                                return;
+                            }
+                            try {
+                                processor.onCredentialsUpdated(token, url);
+                            } catch (Throwable t) {
+                                LOGGER.warn("FrameProcessor onCredentialsUpdated failed", t);
+                            }
+                        }
+                    });
+        } catch (RuntimeException e) {
+            LOGGER.warn("Failed to bind FrameProcessor to track context", e);
+        }
     }
 
     private static void closeQuietly(AutoCloseable closeable) {
@@ -387,6 +509,8 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
         private final int capacity;
         private final Integer frameSizeMs;
         private final NoiseCancellationOptions noiseCancellation;
+        private final FrameProcessor<AudioFrame> frameProcessor;
+        private final Boolean autoCloseFrameProcessor;
 
         private Options(Builder builder) {
             if (builder.sampleRate <= 0) {
@@ -410,6 +534,8 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
             this.capacity = builder.capacity;
             this.frameSizeMs = builder.frameSizeMs;
             this.noiseCancellation = builder.noiseCancellation;
+            this.frameProcessor = builder.frameProcessor;
+            this.autoCloseFrameProcessor = builder.autoCloseFrameProcessor;
         }
 
         public static Options defaults() {
@@ -441,6 +567,25 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
             return noiseCancellation;
         }
 
+        /** Optional frame processor applied to decoded frames. */
+        public FrameProcessor<AudioFrame> frameProcessor() {
+            return frameProcessor;
+        }
+
+        /**
+         * Whether closing the stream closes its {@link #frameProcessor()}.
+         * Defaults to {@code true} unless overridden (the {@code fromTrack}
+         * factory applies its Python-compatible {@code false} default when
+         * this value was left unspecified).
+         */
+        public boolean autoCloseFrameProcessor() {
+            return autoCloseFrameProcessor == null || autoCloseFrameProcessor;
+        }
+
+        boolean resolveAutoCloseFrameProcessor(boolean factoryDefault) {
+            return autoCloseFrameProcessor != null ? autoCloseFrameProcessor : factoryDefault;
+        }
+
         public static final class Builder {
 
             private int sampleRate = 48_000;
@@ -448,6 +593,8 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
             private int capacity = 0;
             private Integer frameSizeMs;
             private NoiseCancellationOptions noiseCancellation;
+            private FrameProcessor<AudioFrame> frameProcessor;
+            private Boolean autoCloseFrameProcessor;
 
             private Builder() {
             }
@@ -482,6 +629,18 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
                 return this;
             }
 
+            /** Attaches a frame processor applied to every decoded frame. */
+            public Builder frameProcessor(FrameProcessor<AudioFrame> frameProcessor) {
+                this.frameProcessor = frameProcessor;
+                return this;
+            }
+
+            /** Overrides whether stream close also closes the frame processor. */
+            public Builder autoCloseFrameProcessor(boolean autoCloseFrameProcessor) {
+                this.autoCloseFrameProcessor = autoCloseFrameProcessor;
+                return this;
+            }
+
             public Options build() {
                 return new Options(this);
             }
@@ -496,10 +655,13 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
 
         private final FfiRuntime runtime;
         private final MediaStreamQueue<AudioFrameEvent> queue;
+        private final FrameProcessor<AudioFrame> processor;
 
-        private StreamState(FfiRuntime runtime, int capacity) {
+        private StreamState(
+                FfiRuntime runtime, int capacity, FrameProcessor<AudioFrame> processor) {
             this.runtime = runtime;
             this.queue = new MediaStreamQueue<>(capacity);
+            this.processor = processor;
         }
 
         private MediaStreamQueue<AudioFrameEvent> queue() {
@@ -549,6 +711,17 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
                 }
             }
             if (decoded != null) {
+                if (processor != null && processor.isEnabled()) {
+                    try {
+                        AudioFrame processed = processor.process(decoded);
+                        if (processed != null) {
+                            decoded = processed;
+                        }
+                    } catch (Throwable t) {
+                        LOGGER.warn(
+                                "Frame processing failed, passing through original frame", t);
+                    }
+                }
                 queue.offer(new AudioFrameEvent(decoded));
             }
         }

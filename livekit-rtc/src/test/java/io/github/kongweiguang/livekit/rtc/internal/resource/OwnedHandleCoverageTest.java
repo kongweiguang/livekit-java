@@ -445,6 +445,56 @@ class OwnedHandleCoverageTest {
     }
 
     @Test
+    void phase5bDataTrackAndApmOwnedHandlesAreRegisteredAndExtracted() {
+        assertThat(OwnedHandleExtractor.ownershipPolicies())
+                .containsEntry("publish_data_track.track.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.CALLER_OWNED)
+                .containsEntry("subscribe_data_track.stream.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.CALLER_OWNED)
+                .containsEntry("room_event.data_track_published.track.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.ROOM_OWNED)
+                .containsEntry("new_apm.apm.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.CALLER_OWNED);
+
+        FfiEvent publishTrack = FfiEvent.newBuilder()
+                .setPublishDataTrack(PublishDataTrackCallback.newBuilder()
+                        .setAsyncId(1L)
+                        .setTrack(OwnedLocalDataTrack.newBuilder()
+                                .setHandle(handle(801L))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial();
+        assertThat(OwnedHandleExtractor.extractEventHandles(publishTrack)).containsExactly(801L);
+
+        FfiEvent remoteTrack = roomEvent(RoomEvent.newBuilder()
+                .setDataTrackPublished(DataTrackPublished.newBuilder()
+                        .setTrack(OwnedRemoteDataTrack.newBuilder()
+                                .setHandle(handle(802L))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        assertThat(OwnedHandleExtractor.extractEventHandles(remoteTrack)).containsExactly(802L);
+
+        FfiResponse subscribe = FfiResponse.newBuilder()
+                .setSubscribeDataTrack(SubscribeDataTrackResponse.newBuilder()
+                        .setStream(OwnedDataTrackStream.newBuilder()
+                                .setHandle(handle(803L))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial();
+        assertThat(OwnedHandleExtractor.extractResponseHandles(subscribe)).containsExactly(803L);
+
+        FfiResponse newApm = FfiResponse.newBuilder()
+                .setNewApm(NewApmResponse.newBuilder()
+                        .setApm(OwnedApm.newBuilder()
+                                .setHandle(handle(804L))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial();
+        assertThat(OwnedHandleExtractor.extractResponseHandles(newApm)).containsExactly(804L);
+    }
+
+    @Test
     void phase5DataStreamOwnedHandlesAreRegisteredAndExtracted() {
         assertThat(OwnedHandleExtractor.ownershipPolicies())
                 .containsEntry("room_event.byte_stream_opened.reader.handle",

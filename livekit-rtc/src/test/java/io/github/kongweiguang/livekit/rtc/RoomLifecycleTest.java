@@ -733,6 +733,7 @@ class RoomLifecycleTest {
             fake.emit(roomEvent(ROOM_HANDLE_B, metadataEvent("b1")));
             fake.emit(roomEvent(ROOM_HANDLE_A, metadataEvent("a2")));
             assertThat(aLatch.await(5, TimeUnit.SECONDS)).isTrue();
+            awaitCondition("room B metadata b1", () -> metadataB.size() == 1);
             assertThat(metadataA).containsExactly("a1", "a2");
             assertThat(metadataB).containsExactly("b1");
 

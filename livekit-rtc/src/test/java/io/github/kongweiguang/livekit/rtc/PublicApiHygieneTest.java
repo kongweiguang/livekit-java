@@ -7,11 +7,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrameEvent;
+import io.github.kongweiguang.livekit.rtc.audio.AudioFilter;
 import io.github.kongweiguang.livekit.rtc.audio.AudioMixer;
+import io.github.kongweiguang.livekit.rtc.audio.AudioProcessingModule;
 import io.github.kongweiguang.livekit.rtc.audio.AudioResampler;
 import io.github.kongweiguang.livekit.rtc.audio.AudioResamplerQuality;
 import io.github.kongweiguang.livekit.rtc.audio.AudioSource;
 import io.github.kongweiguang.livekit.rtc.audio.AudioStream;
+import io.github.kongweiguang.livekit.rtc.audio.FrameProcessor;
 import io.github.kongweiguang.livekit.rtc.audio.NoiseCancellationOptions;
 import io.github.kongweiguang.livekit.rtc.data.ByteStreamHandler;
 import io.github.kongweiguang.livekit.rtc.data.ByteStreamInfo;
@@ -20,6 +23,13 @@ import io.github.kongweiguang.livekit.rtc.data.ByteStreamWriter;
 import io.github.kongweiguang.livekit.rtc.data.DataPacket;
 import io.github.kongweiguang.livekit.rtc.data.DataPacketKind;
 import io.github.kongweiguang.livekit.rtc.data.DataPublishOptions;
+import io.github.kongweiguang.livekit.rtc.data.DataTrackFrame;
+import io.github.kongweiguang.livekit.rtc.data.DataTrackInfo;
+import io.github.kongweiguang.livekit.rtc.data.DataTrackStream;
+import io.github.kongweiguang.livekit.rtc.data.LocalDataTrack;
+import io.github.kongweiguang.livekit.rtc.data.PushFrameException;
+import io.github.kongweiguang.livekit.rtc.data.RemoteDataTrack;
+import io.github.kongweiguang.livekit.rtc.data.SubscribeDataTrackException;
 import io.github.kongweiguang.livekit.rtc.data.SendFileOptions;
 import io.github.kongweiguang.livekit.rtc.data.SendTextOptions;
 import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
@@ -32,11 +42,22 @@ import io.github.kongweiguang.livekit.rtc.data.TextStreamReader;
 import io.github.kongweiguang.livekit.rtc.data.TextStreamWriter;
 import io.github.kongweiguang.livekit.rtc.data.Transcription;
 import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
+import io.github.kongweiguang.livekit.rtc.e2ee.E2EEManager;
+import io.github.kongweiguang.livekit.rtc.e2ee.E2EEOptions;
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionState;
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionType;
+import io.github.kongweiguang.livekit.rtc.e2ee.FrameCryptor;
+import io.github.kongweiguang.livekit.rtc.e2ee.KeyDerivationFunction;
+import io.github.kongweiguang.livekit.rtc.e2ee.KeyProvider;
+import io.github.kongweiguang.livekit.rtc.e2ee.KeyProviderOptions;
 import io.github.kongweiguang.livekit.rtc.rpc.RpcCallInfo;
 import io.github.kongweiguang.livekit.rtc.rpc.RpcError;
 import io.github.kongweiguang.livekit.rtc.rpc.RpcHandler;
 import io.github.kongweiguang.livekit.rtc.rpc.RpcInterceptor;
 import io.github.kongweiguang.livekit.rtc.rpc.RpcInvocationData;
+import io.github.kongweiguang.livekit.rtc.stats.RtcStats;
+import io.github.kongweiguang.livekit.rtc.stats.RtcStatsReport;
+import io.github.kongweiguang.livekit.rtc.stats.RtcStatsType;
 import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
 import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
 import io.github.kongweiguang.livekit.rtc.participant.Participant;
@@ -156,6 +177,9 @@ class PublicApiHygieneTest {
             AudioSource.class,
             AudioStream.class,
             AudioStream.Options.class,
+            AudioProcessingModule.class,
+            AudioFilter.class,
+            FrameProcessor.class,
             AudioResampler.class,
             AudioResamplerQuality.class,
             AudioMixer.class,
@@ -174,6 +198,27 @@ class PublicApiHygieneTest {
             EncodedVideoSource.class,
             AVSynchronizer.class,
             StreamException.class,
+            DataTrackInfo.class,
+            DataTrackFrame.class,
+            PushFrameException.class,
+            SubscribeDataTrackException.class,
+            LocalDataTrack.class,
+            RemoteDataTrack.class,
+            DataTrackStream.class,
+            DataTrackStream.Options.class,
+            DataTrackStream.Options.Builder.class,
+            E2EEManager.class,
+            E2EEOptions.class,
+            KeyProvider.class,
+            KeyProviderOptions.class,
+            KeyProviderOptions.Builder.class,
+            FrameCryptor.class,
+            EncryptionType.class,
+            EncryptionState.class,
+            KeyDerivationFunction.class,
+            RtcStats.class,
+            RtcStatsReport.class,
+            RtcStatsType.class,
             TextStreamInfo.class,
             ByteStreamInfo.class,
             TextStreamHandler.class,

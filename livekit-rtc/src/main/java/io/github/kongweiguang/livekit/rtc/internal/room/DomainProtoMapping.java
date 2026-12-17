@@ -4,6 +4,8 @@
 package io.github.kongweiguang.livekit.rtc.internal.room;
 
 import io.github.kongweiguang.livekit.rtc.data.DataPacketKind;
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionState;
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionType;
 import io.github.kongweiguang.livekit.rtc.internal.proto.AudioTrackFeature;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FrameMetadataFeature;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantInfo;
@@ -79,6 +81,7 @@ public final class DomainProtoMapping {
                 info.getHeight(),
                 info.getMimeType(),
                 info.getMuted(),
+                encryptionType(info.getEncryptionType()),
                 audioFeatures,
                 frameFeatures);
     }
@@ -90,6 +93,40 @@ public final class DomainProtoMapping {
                 trackKind(info.getKind()),
                 streamState(info.getStreamState()),
                 info.getMuted());
+    }
+
+    public static io.github.kongweiguang.livekit.rtc.data.DataTrackInfo dataTrackInfo(
+            io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackInfo info) {
+        return new io.github.kongweiguang.livekit.rtc.data.DataTrackInfo(
+                info.getSid(), info.getName(), info.getUsesE2Ee());
+    }
+
+    public static EncryptionType encryptionType(
+            io.github.kongweiguang.livekit.rtc.internal.proto.EncryptionType type) {
+        if (type == null) {
+            return EncryptionType.NONE;
+        }
+        return switch (type) {
+            case NONE -> EncryptionType.NONE;
+            case GCM -> EncryptionType.GCM;
+            case CUSTOM -> EncryptionType.CUSTOM;
+        };
+    }
+
+    public static EncryptionState encryptionState(
+            io.github.kongweiguang.livekit.rtc.internal.proto.EncryptionState state) {
+        if (state == null) {
+            return EncryptionState.INTERNAL_ERROR;
+        }
+        return switch (state) {
+            case NEW -> EncryptionState.NEW;
+            case OK -> EncryptionState.OK;
+            case ENCRYPTION_FAILED -> EncryptionState.ENCRYPTION_FAILED;
+            case DECRYPTION_FAILED -> EncryptionState.DECRYPTION_FAILED;
+            case MISSING_KEY -> EncryptionState.MISSING_KEY;
+            case KEY_RATCHETED -> EncryptionState.KEY_RATCHETED;
+            case INTERNAL_ERROR -> EncryptionState.INTERNAL_ERROR;
+        };
     }
 
     public static ParticipantKind participantKind(

@@ -8,8 +8,11 @@ import io.github.kongweiguang.livekit.rtc.DataStreamOptions;
 import io.github.kongweiguang.livekit.rtc.IceServer;
 import io.github.kongweiguang.livekit.rtc.IceTransportType;
 import io.github.kongweiguang.livekit.rtc.RoomOptions;
+import io.github.kongweiguang.livekit.rtc.RoomOptionsExtension;
 import io.github.kongweiguang.livekit.rtc.RtcConfiguration;
 import io.github.kongweiguang.livekit.rtc.SimulateScenarioKind;
+import io.github.kongweiguang.livekit.rtc.e2ee.E2EEOptions;
+import io.github.kongweiguang.livekit.rtc.e2ee.KeyProviderOptions;
 import io.github.kongweiguang.livekit.rtc.internal.proto.RoomDataStreamOptions;
 import io.github.kongweiguang.livekit.rtc.internal.proto.RoomInfo;
 import java.time.Duration;
@@ -66,8 +69,19 @@ public final class RoomProtoMapping {
                     .setMaxPayloadByteLength(dataStream.maxPayloadByteLength()));
         }
 
-        // Future phases (E2EE in 5B) extend this switch via RoomOptionsExtension
-        // implementations; unknown markers are ignored safely for now.
+        E2EEOptions encryption = options.encryption();
+        if (encryption == null) {
+            for (RoomOptionsExtension extension : options.extensions()) {
+                if (extension instanceof E2EEOptions e2ee) {
+                    encryption = e2ee;
+                    break;
+                }
+            }
+        }
+        if (encryption != null) {
+            builder.setEncryption(toProto(encryption));
+        }
+        // Unknown RoomOptionsExtension markers are ignored safely.
         return builder.buildPartial();
     }
 
@@ -204,6 +218,46 @@ public final class RoomProtoMapping {
                     io.github.kongweiguang.livekit.rtc.internal.proto.SimulateScenarioKind.SIMULATE_FULL_RECONNECT;
             case DISCONNECT_SIGNAL_ON_RESUME ->
                     io.github.kongweiguang.livekit.rtc.internal.proto.SimulateScenarioKind.SIMULATE_DISCONNECT_SIGNAL_ON_RESUME;
+        };
+    }
+
+    private static io.github.kongweiguang.livekit.rtc.internal.proto.E2eeOptions toProto(
+            E2EEOptions options) {
+        KeyProviderOptions kp = options.keyProviderOptions();
+        io.github.kongweiguang.livekit.rtc.internal.proto.KeyProviderOptions.Builder kpBuilder =
+                io.github.kongweiguang.livekit.rtc.internal.proto.KeyProviderOptions.newBuilder()
+                        .setRatchetWindowSize(kp.ratchetWindowSize())
+                        .setRatchetSalt(com.google.protobuf.ByteString.copyFrom(
+                                kp.ratchetSalt()))
+                        .setFailureTolerance(kp.failureTolerance())
+                        .setKeyRingSize(kp.keyRingSize())
+                        .setKeyDerivationFunction(toProto(kp.keyDerivationFunction()));
+        byte[] sharedKey = kp.sharedKey();
+        if (sharedKey != null) {
+            kpBuilder.setSharedKey(com.google.protobuf.ByteString.copyFrom(sharedKey));
+        }
+        return io.github.kongweiguang.livekit.rtc.internal.proto.E2eeOptions.newBuilder()
+                .setEncryptionType(toProto(options.encryptionType()))
+                .setKeyProviderOptions(kpBuilder.buildPartial())
+                .buildPartial();
+    }
+
+    private static io.github.kongweiguang.livekit.rtc.internal.proto.EncryptionType toProto(
+            io.github.kongweiguang.livekit.rtc.e2ee.EncryptionType type) {
+        return switch (type) {
+            case NONE -> io.github.kongweiguang.livekit.rtc.internal.proto.EncryptionType.NONE;
+            case GCM -> io.github.kongweiguang.livekit.rtc.internal.proto.EncryptionType.GCM;
+            case CUSTOM -> io.github.kongweiguang.livekit.rtc.internal.proto.EncryptionType.CUSTOM;
+        };
+    }
+
+    private static io.github.kongweiguang.livekit.rtc.internal.proto.KeyDerivationFunction toProto(
+            io.github.kongweiguang.livekit.rtc.e2ee.KeyDerivationFunction function) {
+        return switch (function) {
+            case PBKDF2 ->
+                    io.github.kongweiguang.livekit.rtc.internal.proto.KeyDerivationFunction.PBKDF2;
+            case HKDF ->
+                    io.github.kongweiguang.livekit.rtc.internal.proto.KeyDerivationFunction.HKDF;
         };
     }
 

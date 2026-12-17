@@ -3,11 +3,17 @@
  */
 package io.github.kongweiguang.livekit.rtc.track;
 
+import io.github.kongweiguang.livekit.rtc.LiveKitException;
 import io.github.kongweiguang.livekit.rtc.Room;
 import io.github.kongweiguang.livekit.rtc.RoomListener;
 import io.github.kongweiguang.livekit.rtc.internal.audio.AudioInternals;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
+import io.github.kongweiguang.livekit.rtc.internal.proto.FfiEvent;
+import io.github.kongweiguang.livekit.rtc.internal.proto.FfiRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.GetStatsCallback;
+import io.github.kongweiguang.livekit.rtc.internal.proto.GetStatsRequest;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
+import io.github.kongweiguang.livekit.rtc.internal.room.StatsProtoMapping;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomStateAccess;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import io.github.kongweiguang.livekit.rtc.internal.video.VideoInternals;
@@ -15,6 +21,7 @@ import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.LongFunction;
 import org.slf4j.Logger;
@@ -252,6 +259,40 @@ public abstract class Track {
             notifyCredentialsTo(current, listener);
         }
         return () -> contextListeners.remove(entry);
+    }
+
+    /**
+     * Fetches native WebRTC statistics for this track.
+     *
+     * <p>The returned list is an unmodifiable protobuf-free snapshot of every
+     * populated field on each reported {@code RtcStats} entry.
+     */
+    public CompletableFuture<java.util.List<
+            io.github.kongweiguang.livekit.rtc.stats.RtcStats>> getStats() {
+        try {
+            return handle.withBorrow(trackHandle -> runtime.sendAsyncRequest(
+                    asyncId -> FfiRequest.newBuilder()
+                            .setGetStats(GetStatsRequest.newBuilder()
+                                    .setTrackHandle(trackHandle)
+                                    .setRequestAsyncId(asyncId)
+                                    .buildPartial())
+                            .buildPartial(),
+                    FfiEvent.MessageCase.GET_STATS,
+                    response -> response.getGetStats().getAsyncId(),
+                    event -> {
+                        GetStatsCallback callback = event.getGetStats();
+                        if (callback.hasError() && !callback.getError().isEmpty()) {
+                            throw new LiveKitException(
+                                    "Failed to get track stats: " + callback.getError());
+                        }
+                        return StatsProtoMapping.toStatsList(callback.getStatsList());
+                    },
+                    event -> runtime.dropOwnedHandles(event)));
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(t instanceof LiveKitException
+                    ? t
+                    : new LiveKitException("Failed to get track stats: " + t.getMessage(), t));
+        }
     }
 
     /** Internal SDK plumbing: borrows the track handle for a native request. */

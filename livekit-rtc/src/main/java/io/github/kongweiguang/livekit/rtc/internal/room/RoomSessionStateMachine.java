@@ -237,6 +237,104 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
                 new LiveKitException("Room is disconnected and has no SID"));
     }
 
+    /** Fetches session-wide publisher/subscriber RTC statistics from the active room. */
+    public CompletableFuture<io.github.kongweiguang.livekit.rtc.stats.RtcStatsReport> getRtcStats() {
+        Session current;
+        long gen = generation;
+        synchronized (stateLock) {
+            current = session;
+        }
+        if (current == null || current.cleanedUp || current.generation != gen || !isConnected()) {
+            return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
+        }
+        long roomHandle = current.roomHandleId;
+        CompletableFuture<io.github.kongweiguang.livekit.rtc.stats.RtcStatsReport> pending;
+        try {
+            pending = runtime.sendAsyncRequest(
+                    asyncId -> FfiRequest.newBuilder()
+                            .setGetSessionStats(
+                                    io.github.kongweiguang.livekit.rtc.internal.proto
+                                            .GetSessionStatsRequest.newBuilder()
+                                            .setRoomHandle(roomHandle)
+                                            .setRequestAsyncId(asyncId)
+                                            .buildPartial())
+                            .buildPartial(),
+                    FfiEvent.MessageCase.GET_SESSION_STATS,
+                    response -> response.getGetSessionStats().getAsyncId(),
+                    event -> {
+                        io.github.kongweiguang.livekit.rtc.internal.proto
+                                .GetSessionStatsCallback callback = event.getGetSessionStats();
+                        if (callback.hasError() && !callback.getError().isEmpty()) {
+                            throw new LiveKitException(
+                                    "Failed to get session stats: " + callback.getError());
+                        }
+                        if (!callback.hasResult()) {
+                            return new io.github.kongweiguang.livekit.rtc.stats.RtcStatsReport(
+                                    java.util.List.of(), java.util.List.of());
+                        }
+                        return StatsProtoMapping.toReport(callback.getResult());
+                    },
+                    event -> runtime.dropOwnedHandles(event));
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(t instanceof LiveKitException
+                    ? t
+                    : new LiveKitException(
+                            "Failed to get session stats: " + messageOf(t), t));
+        }
+        CompletableFuture<io.github.kongweiguang.livekit.rtc.stats.RtcStatsReport> result =
+                new CompletableFuture<>();
+        pending.whenComplete((report, error) -> {
+            if (error != null) {
+                Throwable cause = unwrapCompletion(error);
+                result.completeExceptionally(cause instanceof LiveKitException ? cause
+                        : new LiveKitException(
+                                "Failed to get session stats: " + messageOf(cause), cause));
+                return;
+            }
+            Session active;
+            synchronized (stateLock) {
+                active = session;
+            }
+            if (active != current || active.cleanedUp || generation != gen || !isConnected()) {
+                result.completeExceptionally(
+                        new LiveKitException("Room session closed while fetching rtc stats"));
+                return;
+            }
+            result.complete(report);
+        });
+        return result;
+    }
+
+    /**
+     * Preconnects to the best region for the given URL/token without joining
+     * a room. Completes when the native prepare callback arrives.
+     */
+    public CompletableFuture<Void> prepareConnection(String url, String token) {
+        Objects.requireNonNull(url, "url");
+        Objects.requireNonNull(token, "token");
+        try {
+            return runtime.sendAsyncRequest(
+                    asyncId -> FfiRequest.newBuilder()
+                            .setPrepareConnection(
+                                    io.github.kongweiguang.livekit.rtc.internal.proto
+                                            .PrepareConnectionRequest.newBuilder()
+                                            .setUrl(url)
+                                            .setToken(token)
+                                            .setRequestAsyncId(asyncId)
+                                            .buildPartial())
+                            .buildPartial(),
+                    FfiEvent.MessageCase.PREPARE_CONNECTION,
+                    response -> response.getPrepareConnection().getAsyncId(),
+                    event -> null,
+                    event -> runtime.dropOwnedHandles(event));
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(t instanceof LiveKitException
+                    ? t
+                    : new LiveKitException(
+                            "Failed to prepare connection: " + messageOf(t), t));
+        }
+    }
+
     public void simulateScenario(SimulateScenarioKind scenario) {
         Objects.requireNonNull(scenario, "scenario");
         Session current = this.session;

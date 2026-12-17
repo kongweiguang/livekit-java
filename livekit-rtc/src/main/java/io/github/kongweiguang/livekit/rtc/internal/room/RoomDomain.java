@@ -11,8 +11,13 @@ import io.github.kongweiguang.livekit.rtc.Room;
 import io.github.kongweiguang.livekit.rtc.data.DataPacket;
 import io.github.kongweiguang.livekit.rtc.data.DataPacketKind;
 import io.github.kongweiguang.livekit.rtc.data.DataPublishOptions;
+import io.github.kongweiguang.livekit.rtc.data.DataTrackInfo;
+import io.github.kongweiguang.livekit.rtc.data.LocalDataTrack;
+import io.github.kongweiguang.livekit.rtc.data.RemoteDataTrack;
 import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
 import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
+import io.github.kongweiguang.livekit.rtc.e2ee.E2EEManager;
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionState;
 import io.github.kongweiguang.livekit.rtc.internal.ffi.NativeBuffer;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ActiveSpeakersChanged;
 import io.github.kongweiguang.livekit.rtc.internal.proto.AttributesEntry;
@@ -21,10 +26,17 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.ByteStreamOpened;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectionQualityChanged;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectionStateChanged;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackOptions;
+import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedRemoteDataTrack;
+import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataTrackCallback;
+import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataTrackRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.DataPacketReceived;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackPublished;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiEvent;
+import io.github.kongweiguang.livekit.rtc.internal.proto.E2eeStateChanged;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantEncryptionStatusChanged;
 import io.github.kongweiguang.livekit.rtc.internal.proto.LocalTrackPublished;
 import io.github.kongweiguang.livekit.rtc.internal.proto.LocalTrackRepublished;
 import io.github.kongweiguang.livekit.rtc.internal.proto.LocalTrackSubscribed;
@@ -131,18 +143,27 @@ public final class RoomDomain implements RoomEventSink {
     private final RoomEventNotifier notifier;
 
     private final Map<String, RemoteParticipant> remoteParticipants = new LinkedHashMap<>();
+    private final Map<String, RemoteDataTrack> dataTracks = new LinkedHashMap<>();
     private volatile Map<String, RemoteParticipant> remoteParticipantsView = Map.of();
     private volatile LocalParticipant localParticipant;
     private final Set<String> pendingLocalPublishedSids = new HashSet<>();
     private final Set<String> pendingLocalSubscribedSids = new HashSet<>();
     private final RoomDataStreams dataStreams;
     private volatile long localParticipantHandleId;
+    private volatile E2EEManager e2eeManager;
 
     public RoomDomain(Room room, RoomSessionStateMachine state, RoomEventNotifier notifier) {
         this.room = Objects.requireNonNull(room, "room");
         this.state = Objects.requireNonNull(state, "state");
         this.notifier = Objects.requireNonNull(notifier, "notifier");
         this.dataStreams = new RoomDataStreams(room, state, () -> localParticipant);
+        this.e2eeManager = new E2EEManager(room, null);
+    }
+
+    /** Room-scoped E2EE manager view (disabled until configured). */
+    public E2EEManager e2eeManager() {
+        E2EEManager current = e2eeManager;
+        return current != null ? current : new E2EEManager(room, null);
     }
 
     /** Room-scoped data stream / transcription / DTMF coordinator. */
@@ -173,6 +194,7 @@ public final class RoomDomain implements RoomEventSink {
 
     @Override
     public boolean onConnectResult(RoomStateAccess roomState, ConnectCallback.Result result) {
+        this.e2eeManager = new E2EEManager(room, roomState.options().encryption());
         LocalParticipant newLocal = null;
         List<RemoteParticipant> newRemotes = new ArrayList<>();
         OwnedParticipant localOwned = result.getLocalParticipant();
@@ -246,8 +268,13 @@ public final class RoomDomain implements RoomEventSink {
         }
         remoteParticipants.clear();
         refreshRemoteView();
+        for (RemoteDataTrack track : new ArrayList<>(dataTracks.values())) {
+            closeQuietly(track::close);
+        }
+        dataTracks.clear();
         this.localParticipant = null;
         this.localParticipantHandleId = 0L;
+        this.e2eeManager = new E2EEManager(room, null);
         pendingLocalPublishedSids.clear();
         pendingLocalSubscribedSids.clear();
     }
@@ -659,6 +686,66 @@ public final class RoomDomain implements RoomEventSink {
             return true;
         }
         notifier.participantPermissionsChanged(participant);
+        return true;
+    }
+
+    @Override
+    public boolean onDataTrackPublished(RoomStateAccess roomState, DataTrackPublished event) {
+        OwnedRemoteDataTrack owned = event.getTrack();
+        long handleId = owned.getHandle().getId();
+        if (handleId == 0L) {
+            return true;
+        }
+        DataTrackInfo info = DomainProtoMapping.dataTrackInfo(owned.getInfo());
+        RemoteDataTrack track;
+        try {
+            track = new RemoteDataTrack(
+                    room, handleId, info, owned.getPublisherIdentity());
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to adopt remote data track handle {}", handleId, t);
+            state.runtime().dropHandle(handleId);
+            return true;
+        }
+        RemoteDataTrack previous = dataTracks.put(info.sid(), track);
+        if (previous != null && previous != track) {
+            closeQuietly(previous::close);
+        }
+        try {
+            state.resources().register(track);
+        } catch (RuntimeException e) {
+            LOGGER.debug("Remote data track not registered with room resources: {}",
+                    e.getMessage());
+        }
+        notifier.dataTrackPublished(track);
+        return true;
+    }
+
+    @Override
+    public boolean onDataTrackUnpublished(
+            RoomStateAccess roomState, io.github.kongweiguang.livekit.rtc.internal.proto
+                    .DataTrackUnpublished event) {
+        String sid = event.getSid();
+        RemoteDataTrack track = dataTracks.remove(sid);
+        if (track != null) {
+            closeQuietly(track::close);
+        }
+        notifier.dataTrackUnpublished(sid);
+        return true;
+    }
+
+    @Override
+    public boolean onE2eeStateChanged(RoomStateAccess roomState, E2eeStateChanged event) {
+        Participant participant = retrieveParticipant(event.getParticipantIdentity());
+        EncryptionState state = DomainProtoMapping.encryptionState(event.getState());
+        notifier.e2eeStateChanged(participant, state);
+        return true;
+    }
+
+    @Override
+    public boolean onParticipantEncryptionStatusChanged(
+            RoomStateAccess roomState, ParticipantEncryptionStatusChanged event) {
+        Participant participant = retrieveParticipant(event.getParticipantIdentity());
+        notifier.participantEncryptionStatusChanged(participant, event.getIsEncrypted());
         return true;
     }
 
@@ -1099,6 +1186,114 @@ public final class RoomDomain implements RoomEventSink {
         }
         retireLocalPublication(trackSid);
         caller.complete(null);
+    }
+
+    public CompletableFuture<LocalDataTrack> publishDataTrack(String name) {
+        Objects.requireNonNull(name, "name");
+        LocalParticipant local = localParticipant;
+        if (local == null || !state.isConnected()) {
+            return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
+        }
+        long generation = state.generation();
+        FfiRuntime runtime = state.runtime();
+        CompletableFuture<LocalDataTrack> caller = new CompletableFuture<>();
+        CompletableFuture<FfiEvent> pending;
+        try {
+            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
+                    asyncId -> FfiRequest.newBuilder()
+                            .setPublishDataTrack(PublishDataTrackRequest.newBuilder()
+                                    .setLocalParticipantHandle(localHandle)
+                                    .setOptions(DataTrackOptions.newBuilder()
+                                            .setName(name)
+                                            .buildPartial())
+                                    .setRequestAsyncId(asyncId)
+                                    .buildPartial())
+                            .buildPartial(),
+                    FfiEvent.MessageCase.PUBLISH_DATA_TRACK,
+                    response -> response.getPublishDataTrack().getAsyncId(),
+                    event -> event,
+                    event -> runtime.dropOwnedHandles(event)));
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(new LiveKitException(
+                    "Failed to publish data track: " + messageOf(t), t));
+        }
+        pending.whenComplete((event, error) -> state.executeOnLane(
+                () -> completePublishDataTrack(
+                        caller, generation, local, name, event, error)));
+        caller.whenComplete((ignored, error) -> {
+            if (caller.isCancelled()) {
+                pending.cancel(false);
+            }
+        });
+        return caller;
+    }
+
+    private void completePublishDataTrack(
+            CompletableFuture<LocalDataTrack> caller,
+            long generation,
+            LocalParticipant local,
+            String name,
+            FfiEvent event,
+            Throwable error) {
+        if (error instanceof CancellationException) {
+            return;
+        }
+        if (caller.isCancelled()) {
+            if (event != null) {
+                state.runtime().dropOwnedHandles(event);
+            }
+            return;
+        }
+        if (error != null) {
+            Throwable cause = unwrap(error);
+            caller.completeExceptionally(new LiveKitException(
+                    "Failed to publish data track: " + messageOf(cause), cause));
+            return;
+        }
+        if (!isSessionActive(generation) || localParticipant != local) {
+            state.runtime().dropOwnedHandles(event);
+            caller.completeExceptionally(new LiveKitException(
+                    "Room session closed while publishing data track " + name));
+            return;
+        }
+        PublishDataTrackCallback callback = event.getPublishDataTrack();
+        if (callback.hasError()) {
+            state.runtime().dropOwnedHandles(event);
+            var protoError = callback.getError();
+            caller.completeExceptionally(new LiveKitException(
+                    "Failed to publish data track: " + protoError.getMessage()
+                            + " (code " + protoError.getCode().getNumber() + ")"));
+            return;
+        }
+        if (!callback.hasTrack()) {
+            state.runtime().dropOwnedHandles(event);
+            caller.completeExceptionally(new LiveKitException(
+                    "PublishDataTrackCallback did not include a track"));
+            return;
+        }
+        long handleId = callback.getTrack().getHandle().getId();
+        if (handleId == 0L) {
+            caller.completeExceptionally(new LiveKitException(
+                    "PublishDataTrackCallback included an invalid handle"));
+            return;
+        }
+        LocalDataTrack track;
+        try {
+            DataTrackInfo info = DomainProtoMapping.dataTrackInfo(callback.getTrack().getInfo());
+            track = new LocalDataTrack(room, handleId, info);
+        } catch (Throwable t) {
+            state.runtime().dropHandle(handleId);
+            caller.completeExceptionally(
+                    new LiveKitException("Failed to adopt published data track handle", t));
+            return;
+        }
+        try {
+            state.resources().register(track);
+        } catch (RuntimeException e) {
+            LOGGER.debug("Local data track not registered with room resources: {}",
+                    e.getMessage());
+        }
+        caller.complete(track);
     }
 
     public CompletableFuture<Void> publishData(byte[] payload, DataPublishOptions options) {

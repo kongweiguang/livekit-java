@@ -8,6 +8,7 @@ import io.github.kongweiguang.livekit.rtc.Room;
 import io.github.kongweiguang.livekit.rtc.data.ByteStreamInfo;
 import io.github.kongweiguang.livekit.rtc.data.ByteStreamWriter;
 import io.github.kongweiguang.livekit.rtc.data.DataPublishOptions;
+import io.github.kongweiguang.livekit.rtc.data.LocalDataTrack;
 import io.github.kongweiguang.livekit.rtc.data.SendFileOptions;
 import io.github.kongweiguang.livekit.rtc.data.SendTextOptions;
 import io.github.kongweiguang.livekit.rtc.data.StreamBytesOptions;
@@ -88,6 +89,12 @@ public final class LocalParticipant extends Participant {
     public CompletableFuture<Void> unpublishTrack(String trackSid) {
         Objects.requireNonNull(trackSid, "trackSid");
         return RoomInternals.domain(room).unpublishTrack(trackSid);
+    }
+
+    /** Publishes a new local data track with the given stable name. */
+    public CompletableFuture<LocalDataTrack> publishDataTrack(String name) {
+        Objects.requireNonNull(name, "name");
+        return RoomInternals.domain(room).publishDataTrack(name);
     }
 
     public CompletableFuture<Void> publishData(byte[] payload) {

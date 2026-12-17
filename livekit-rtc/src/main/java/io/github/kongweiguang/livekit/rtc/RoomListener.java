@@ -6,6 +6,7 @@ package io.github.kongweiguang.livekit.rtc;
 import io.github.kongweiguang.livekit.rtc.data.DataPacket;
 import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
 import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionState;
 import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
 import io.github.kongweiguang.livekit.rtc.participant.Participant;
 import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
@@ -159,6 +160,24 @@ public interface RoomListener {
     /** Called when a participant's connection quality changes. */
     default void onConnectionQualityChanged(
             Room room, Participant participant, ConnectionQuality quality) {
+    }
+
+    /** Called when a participant's E2EE state changes. */
+    default void onE2eeStateChanged(Room room, Participant participant, EncryptionState state) {
+    }
+
+    /** Called when a participant's encryption status (encrypted/plain) changes. */
+    default void onParticipantEncryptionStatusChanged(
+            Room room, Participant participant, boolean isEncrypted) {
+    }
+
+    /** Called when a remote participant publishes a data track. */
+    default void onDataTrackPublished(
+            Room room, io.github.kongweiguang.livekit.rtc.data.RemoteDataTrack track) {
+    }
+
+    /** Called when a remote data track is unpublished, by SID. */
+    default void onDataTrackUnpublished(Room room, String sid) {
     }
 
     /** Called when a user data packet is received from the room. */

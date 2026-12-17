@@ -27,6 +27,10 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantInfo;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantKind;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantState;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PerformRpcResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.GetSessionStatsResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.GetStatsResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.PrepareConnectionResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataTrackResponse;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PublishSipDtmfResponse;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PublishTranscriptionResponse;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ReadyForRoomEventResponse;
@@ -53,6 +57,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.IntConsumer;
 
 /** Deterministic Phase 5A test transport and room helpers. */
@@ -162,10 +167,31 @@ final class Phase5TestSupport {
         final Set<Long> liveHandles = ConcurrentHashMap.newKeySet();
         final Set<Long> rustTakenHandles = ConcurrentHashMap.newKeySet();
         volatile Consumer<FfiRequest> requestHook;
+        volatile Function<FfiRequest, FfiResponse> responder;
         volatile boolean disposed;
 
         void trackHandle(long handleId) {
             liveHandles.add(handleId);
+        }
+
+        int requestCount(FfiRequest.MessageCase messageCase) {
+            int count = 0;
+            for (FfiRequest request : requests) {
+                if (request.getMessageCase() == messageCase) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        long dropsFor(long handleId) {
+            long count = 0;
+            for (Long dropped : allDrops) {
+                if (dropped == handleId) {
+                    count++;
+                }
+            }
+            return count;
         }
 
         void emit(FfiEvent event) {
@@ -215,8 +241,12 @@ final class Phase5TestSupport {
             if (hook != null) {
                 hook.accept(request);
             }
-            FfiResponse response = defaultResponse(request);
-            return response.toByteArray();
+            Function<FfiRequest, FfiResponse> currentResponder = responder;
+            FfiResponse response = currentResponder != null
+                    ? currentResponder.apply(request)
+                    : defaultResponse(request);
+            return (response == null ? FfiResponse.getDefaultInstance() : response)
+                    .toByteArray();
         }
 
         private void simulateTakeHandle(FfiRequest request) {
@@ -240,7 +270,7 @@ final class Phase5TestSupport {
             }
         }
 
-        private static FfiResponse defaultResponse(FfiRequest request) {
+        static FfiResponse defaultResponse(FfiRequest request) {
             return switch (request.getMessageCase()) {
                 case CONNECT -> FfiResponse.newBuilder()
                         .setConnect(ConnectResponse.newBuilder()
@@ -327,6 +357,26 @@ final class Phase5TestSupport {
                 case PERFORM_RPC -> FfiResponse.newBuilder()
                         .setPerformRpc(PerformRpcResponse.newBuilder()
                                 .setAsyncId(request.getPerformRpc().getRequestAsyncId())
+                                .buildPartial())
+                        .buildPartial();
+                case PUBLISH_DATA_TRACK -> FfiResponse.newBuilder()
+                        .setPublishDataTrack(PublishDataTrackResponse.newBuilder()
+                                .setAsyncId(request.getPublishDataTrack().getRequestAsyncId())
+                                .buildPartial())
+                        .buildPartial();
+                case GET_SESSION_STATS -> FfiResponse.newBuilder()
+                        .setGetSessionStats(GetSessionStatsResponse.newBuilder()
+                                .setAsyncId(request.getGetSessionStats().getRequestAsyncId())
+                                .buildPartial())
+                        .buildPartial();
+                case GET_STATS -> FfiResponse.newBuilder()
+                        .setGetStats(GetStatsResponse.newBuilder()
+                                .setAsyncId(request.getGetStats().getRequestAsyncId())
+                                .buildPartial())
+                        .buildPartial();
+                case PREPARE_CONNECTION -> FfiResponse.newBuilder()
+                        .setPrepareConnection(PrepareConnectionResponse.newBuilder()
+                                .setAsyncId(request.getPrepareConnection().getRequestAsyncId())
                                 .buildPartial())
                         .buildPartial();
                 default -> FfiResponse.getDefaultInstance();

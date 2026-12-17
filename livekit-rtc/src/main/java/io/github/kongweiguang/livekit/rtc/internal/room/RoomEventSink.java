@@ -4,6 +4,7 @@
 package io.github.kongweiguang.livekit.rtc.internal.room;
 
 import io.github.kongweiguang.livekit.rtc.DisconnectReason;
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionState;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ActiveSpeakersChanged;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ByteStreamOpened;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ChatMessageReceived;
@@ -130,6 +131,10 @@ public interface RoomEventSink {
         return false;
     }
 
+    default boolean onE2eeStateChanged(RoomStateAccess room, E2eeStateChanged event) {
+        return false;
+    }
+
     default boolean onActiveSpeakersChanged(RoomStateAccess room, ActiveSpeakersChanged event) {
         return false;
     }
@@ -186,10 +191,6 @@ public interface RoomEventSink {
     }
 
     default boolean onReconnected(RoomStateAccess room, Reconnected event) {
-        return false;
-    }
-
-    default boolean onE2eeStateChanged(RoomStateAccess room, E2eeStateChanged event) {
         return false;
     }
 

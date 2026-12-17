@@ -3,6 +3,7 @@
  */
 package io.github.kongweiguang.livekit.rtc.track;
 
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionType;
 import java.util.List;
 
 /**
@@ -22,6 +23,7 @@ public record TrackPublicationSnapshot(
         int height,
         String mimeType,
         boolean muted,
+        EncryptionType encryptionType,
         List<AudioTrackFeature> audioFeatures,
         List<FrameMetadataFeature> frameMetadataFeatures) {
 
@@ -31,6 +33,7 @@ public record TrackPublicationSnapshot(
         kind = kind == null ? TrackKind.UNKNOWN : kind;
         source = source == null ? TrackSource.UNKNOWN : source;
         mimeType = mimeType == null ? "" : mimeType;
+        encryptionType = encryptionType == null ? EncryptionType.NONE : encryptionType;
         audioFeatures = audioFeatures == null ? List.of() : List.copyOf(audioFeatures);
         frameMetadataFeatures = frameMetadataFeatures == null
                 ? List.of()

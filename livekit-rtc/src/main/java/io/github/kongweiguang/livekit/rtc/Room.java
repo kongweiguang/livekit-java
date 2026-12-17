@@ -8,6 +8,7 @@ import io.github.kongweiguang.livekit.rtc.data.DataPacket;
 import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
 import io.github.kongweiguang.livekit.rtc.data.TextStreamHandler;
 import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionState;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomDomain;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomEventNotifier;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomEventRouter;
@@ -117,6 +118,19 @@ public final class Room implements AutoCloseable {
         return stateMachine.connectionState();
     }
 
+    /** Fetches session-wide publisher/subscriber RTC statistics. */
+    public CompletableFuture<io.github.kongweiguang.livekit.rtc.stats.RtcStatsReport> getRtcStats() {
+        return stateMachine.getRtcStats();
+    }
+
+    /**
+     * Asks the native layer to prepare a direct region connection for the
+     * given URL and token before a later {@link #connect(String, String)} call.
+     */
+    public CompletableFuture<Void> prepareConnection(String url, String token) {
+        return stateMachine.prepareConnection(url, token);
+    }
+
     // ------------------------------------------------------------------
     // Domain views
     // ------------------------------------------------------------------
@@ -136,6 +150,11 @@ public final class Room implements AutoCloseable {
      */
     public Map<String, RemoteParticipant> remoteParticipants() {
         return domain.remoteParticipants();
+    }
+
+    /** Returns the room-scoped end-to-end encryption manager. */
+    public io.github.kongweiguang.livekit.rtc.e2ee.E2EEManager e2eeManager() {
+        return domain.e2eeManager();
     }
 
     // ------------------------------------------------------------------
@@ -432,6 +451,54 @@ public final class Room implements AutoCloseable {
             public void onConnectionQualityChanged(
                     Room room, Participant participant, ConnectionQuality quality) {
                 callback.accept(participant, quality);
+            }
+        });
+    }
+
+    /** Registers a lambda callback for remote data track publications. */
+    public AutoCloseable onDataTrackPublished(
+            Consumer<io.github.kongweiguang.livekit.rtc.data.RemoteDataTrack> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onDataTrackPublished(
+                    Room room, io.github.kongweiguang.livekit.rtc.data.RemoteDataTrack track) {
+                callback.accept(track);
+            }
+        });
+    }
+
+    /** Registers a lambda callback for remote data track removals by SID. */
+    public AutoCloseable onDataTrackUnpublished(Consumer<String> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onDataTrackUnpublished(Room room, String sid) {
+                callback.accept(sid);
+            }
+        });
+    }
+
+    public AutoCloseable onE2eeStateChanged(
+            BiConsumer<Participant, EncryptionState> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onE2eeStateChanged(
+                    Room room, Participant participant, EncryptionState state) {
+                callback.accept(participant, state);
+            }
+        });
+    }
+
+    public AutoCloseable onParticipantEncryptionStatusChanged(
+            BiConsumer<Participant, Boolean> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onParticipantEncryptionStatusChanged(
+                    Room room, Participant participant, boolean isEncrypted) {
+                callback.accept(participant, isEncrypted);
             }
         });
     }
@@ -741,6 +808,29 @@ public final class Room implements AutoCloseable {
                 Participant participant, ConnectionQuality quality) {
             dispatch(listener -> listener.onConnectionQualityChanged(
                     Room.this, participant, quality));
+        }
+
+        @Override
+        public void e2eeStateChanged(Participant participant, EncryptionState state) {
+            dispatch(listener -> listener.onE2eeStateChanged(Room.this, participant, state));
+        }
+
+        @Override
+        public void participantEncryptionStatusChanged(
+                Participant participant, boolean isEncrypted) {
+            dispatch(listener -> listener.onParticipantEncryptionStatusChanged(
+                    Room.this, participant, isEncrypted));
+        }
+
+        @Override
+        public void dataTrackPublished(
+                io.github.kongweiguang.livekit.rtc.data.RemoteDataTrack track) {
+            dispatch(listener -> listener.onDataTrackPublished(Room.this, track));
+        }
+
+        @Override
+        public void dataTrackUnpublished(String sid) {
+            dispatch(listener -> listener.onDataTrackUnpublished(Room.this, sid));
         }
 
         @Override

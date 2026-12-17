@@ -1,0 +1,422 @@
+/*
+ * @author kongweiguang
+ */
+package io.github.kongweiguang.livekit.rtc;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.google.protobuf.ByteString;
+import io.github.kongweiguang.livekit.rtc.data.DataTrackFrame;
+import io.github.kongweiguang.livekit.rtc.data.DataTrackInfo;
+import io.github.kongweiguang.livekit.rtc.data.DataTrackStream;
+import io.github.kongweiguang.livekit.rtc.data.LocalDataTrack;
+import io.github.kongweiguang.livekit.rtc.data.PushFrameException;
+import io.github.kongweiguang.livekit.rtc.data.RemoteDataTrack;
+import io.github.kongweiguang.livekit.rtc.data.SubscribeDataTrackException;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackPublished;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackStreamEOS;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackStreamEvent;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackStreamFrameReceived;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackStreamReadResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackUnpublished;
+import io.github.kongweiguang.livekit.rtc.internal.proto.FfiEvent;
+import io.github.kongweiguang.livekit.rtc.internal.proto.FfiRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.FfiResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.LocalDataTrackIsPublishedResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.LocalDataTrackTryPushRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.LocalDataTrackTryPushError;
+import io.github.kongweiguang.livekit.rtc.internal.proto.LocalDataTrackTryPushErrorCode;
+import io.github.kongweiguang.livekit.rtc.internal.proto.LocalDataTrackTryPushResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.LocalDataTrackUnpublishResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedDataTrackStream;
+import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedLocalDataTrack;
+import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedRemoteDataTrack;
+import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataTrackCallback;
+import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataTrackRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.RemoteDataTrackIsPublishedResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.RoomEvent;
+import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackError;
+import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackErrorCode;
+import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackResponse;
+import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+@Timeout(25)
+class DataTrackTest {
+
+    private static final long ROOM_HANDLE = 5200L;
+    private static final long LOCAL_HANDLE = 5201L;
+    private static final long STREAM_HANDLE = 5300L;
+
+    private Phase5TestSupport.FakeFfiTransport fake;
+    private FfiRuntime runtime;
+    private Room room;
+    private volatile boolean published = true;
+    private volatile boolean pushFails;
+    private volatile long nextStreamHandle = STREAM_HANDLE;
+
+    @BeforeEach
+    void setUp() {
+        fake = new Phase5TestSupport.FakeFfiTransport();
+        runtime = FfiRuntime.create(fake, FfiRuntime.Config.defaults());
+        room = new Room(runtime);
+        fake.responder = this::respond;
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (room != null) {
+            room.close();
+        }
+        if (runtime != null) {
+            runtime.shutdown();
+        }
+        assertThat(fake.unexpectedDrops).as("unexpected drops").isEmpty();
+    }
+
+    private FfiResponse respond(FfiRequest request) {
+        return switch (request.getMessageCase()) {
+            case SUBSCRIBE_DATA_TRACK -> {
+                long streamHandle = nextStreamHandle;
+                nextStreamHandle += 100L;
+                fake.trackHandle(streamHandle);
+                yield FfiResponse.newBuilder()
+                        .setSubscribeDataTrack(SubscribeDataTrackResponse.newBuilder()
+                                .setStream(OwnedDataTrackStream.newBuilder()
+                                        .setHandle(Phase5TestSupport.handle(streamHandle))
+                                        .buildPartial())
+                                .buildPartial())
+                        .buildPartial();
+            }
+            case DATA_TRACK_STREAM_READ -> FfiResponse.newBuilder()
+                    .setDataTrackStreamRead(DataTrackStreamReadResponse.getDefaultInstance())
+                    .buildPartial();
+            case LOCAL_DATA_TRACK_TRY_PUSH -> FfiResponse.newBuilder()
+                    .setLocalDataTrackTryPush(pushFails
+                            ? LocalDataTrackTryPushResponse.newBuilder()
+                                    .setError(LocalDataTrackTryPushError.newBuilder()
+                                            .setCode(LocalDataTrackTryPushErrorCode
+                                                    .LOCAL_DATA_TRACK_TRY_PUSH_ERROR_CODE_QUEUE_FULL)
+                                            .setMessage("queue-full")
+                                            .buildPartial())
+                                    .buildPartial()
+                            : LocalDataTrackTryPushResponse.getDefaultInstance())
+                    .buildPartial();
+            case LOCAL_DATA_TRACK_IS_PUBLISHED -> FfiResponse.newBuilder()
+                    .setLocalDataTrackIsPublished(LocalDataTrackIsPublishedResponse.newBuilder()
+                            .setIsPublished(published)
+                            .buildPartial())
+                    .buildPartial();
+            case LOCAL_DATA_TRACK_UNPUBLISH -> FfiResponse.newBuilder()
+                    .setLocalDataTrackUnpublish(LocalDataTrackUnpublishResponse
+                            .getDefaultInstance())
+                    .buildPartial();
+            case REMOTE_DATA_TRACK_IS_PUBLISHED -> FfiResponse.newBuilder()
+                    .setRemoteDataTrackIsPublished(RemoteDataTrackIsPublishedResponse.newBuilder()
+                            .setIsPublished(published)
+                            .buildPartial())
+                    .buildPartial();
+            default -> Phase5TestSupport.FakeFfiTransport.defaultResponse(request);
+        };
+    }
+
+    @Test
+    void localDataTrackPublishPushUnpublishAndClose() throws Exception {
+        room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
+
+        long trackHandle = 5400L;
+        fake.trackHandle(trackHandle);
+        CompletableFuture<LocalDataTrack> future =
+                room.localParticipant().publishDataTrack("telemetry");
+        PublishDataTrackRequest publish = Phase5TestSupport
+                .lastRequest(fake, FfiRequest.MessageCase.PUBLISH_DATA_TRACK)
+                .getPublishDataTrack();
+        assertThat(publish.getLocalParticipantHandle()).isEqualTo(LOCAL_HANDLE);
+        assertThat(publish.getOptions().getName()).isEqualTo("telemetry");
+        assertThat(publish.getRequestAsyncId()).isPositive();
+
+        fake.emit(FfiEvent.newBuilder()
+                .setPublishDataTrack(PublishDataTrackCallback.newBuilder()
+                        .setAsyncId(publish.getRequestAsyncId())
+                        .setTrack(OwnedLocalDataTrack.newBuilder()
+                                .setHandle(Phase5TestSupport.handle(trackHandle))
+                                .setInfo(protoInfo("sid-track", "telemetry", true))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        LocalDataTrack track = future.get(5, TimeUnit.SECONDS);
+        assertThat(track.info()).isEqualTo(new DataTrackInfo("sid-track", "telemetry", true));
+        assertThat(track.isPublished()).isTrue();
+        published = false;
+        assertThat(track.isPublished()).isFalse();
+        published = true;
+
+        byte[] payload = "frame-1".getBytes(StandardCharsets.UTF_8);
+        track.tryPush(new DataTrackFrame(payload, 1234L));
+        LocalDataTrackTryPushRequest pushRequest = Phase5TestSupport
+                .lastRequest(fake, FfiRequest.MessageCase.LOCAL_DATA_TRACK_TRY_PUSH)
+                .getLocalDataTrackTryPush();
+        assertThat(pushRequest.getTrackHandle()).isEqualTo(trackHandle);
+        assertThat(pushRequest.getFrame().getPayload().toByteArray()).isEqualTo(payload);
+        assertThat(pushRequest.getFrame().getUserTimestamp()).isEqualTo(1234L);
+
+        // default frame without timestamp leaves field unset
+        track.tryPush(new DataTrackFrame(payload, null));
+        LocalDataTrackTryPushRequest secondPush = Phase5TestSupport
+                .lastRequest(fake, FfiRequest.MessageCase.LOCAL_DATA_TRACK_TRY_PUSH)
+                .getLocalDataTrackTryPush();
+        assertThat(secondPush.getFrame().hasUserTimestamp()).isFalse();
+
+        pushFails = true;
+        assertThatThrownBy(() -> track.tryPush(new DataTrackFrame(payload, null)))
+                .isInstanceOf(PushFrameException.class)
+                .satisfies(error -> {
+                    PushFrameException pushError = (PushFrameException) error;
+                    assertThat(pushError.getMessage()).isEqualTo("queue-full");
+                    assertThat(pushError.code()).isEqualTo(LocalDataTrackTryPushErrorCode
+                            .LOCAL_DATA_TRACK_TRY_PUSH_ERROR_CODE_QUEUE_FULL.getNumber());
+                });
+
+        track.unpublish();
+        assertThat(Phase5TestSupport.lastRequest(
+                fake, FfiRequest.MessageCase.LOCAL_DATA_TRACK_UNPUBLISH)
+                .getLocalDataTrackUnpublish().getTrackHandle()).isEqualTo(trackHandle);
+
+        track.close();
+        track.close();
+        assertThat(fake.liveHandles).doesNotContain(trackHandle);
+        assertThat(fake.allDrops.stream().filter(id -> id == trackHandle).count()).isEqualTo(1);
+    }
+
+    @Test
+    void remoteDataTrackPublishUnpublishEventsAndHandles() throws Exception {
+        room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
+        long trackHandle = 5410L;
+        fake.trackHandle(trackHandle);
+        List<RemoteDataTrack> publishedTracks = new CopyOnWriteArrayList<>();
+        List<String> unpublished = new CopyOnWriteArrayList<>();
+        room.onDataTrackPublished(publishedTracks::add);
+        room.onDataTrackUnpublished(unpublished::add);
+
+        fake.emitRoomEvent(ROOM_HANDLE, RoomEvent.newBuilder()
+                .setDataTrackPublished(DataTrackPublished.newBuilder()
+                        .setTrack(OwnedRemoteDataTrack.newBuilder()
+                                .setHandle(Phase5TestSupport.handle(trackHandle))
+                                .setInfo(protoInfo("sid-remote", "sensors", false))
+                                .setPublisherIdentity("remote")
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("remote data track published",
+                () -> publishedTracks.size() == 1);
+        RemoteDataTrack track = publishedTracks.get(0);
+        assertThat(track.info()).isEqualTo(new DataTrackInfo("sid-remote", "sensors", false));
+        assertThat(track.publisherIdentity()).isEqualTo("remote");
+        assertThat(track.isPublished()).isTrue();
+        assertThat(fake.liveHandles).contains(trackHandle);
+
+        fake.emitRoomEvent(ROOM_HANDLE, RoomEvent.newBuilder()
+                .setDataTrackUnpublished(DataTrackUnpublished.newBuilder()
+                        .setSid("sid-remote")
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("remote data track unpublished",
+                () -> unpublished.size() == 1);
+        assertThat(unpublished).containsExactly("sid-remote");
+        assertThat(fake.liveHandles).doesNotContain(trackHandle);
+        assertThat(fake.dropsFor(trackHandle)).isEqualTo(1);
+        assertThat(track.isPublished()).isFalse();
+    }
+
+    @Test
+    void dataTrackStreamEarlyFramesBackpressureEosErrorsAndHandles() throws Exception {
+        room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
+        long trackHandle = 5420L;
+        fake.trackHandle(trackHandle);
+        RemoteDataTrack track = new RemoteDataTrack(
+                room, trackHandle, new DataTrackInfo("sid-stream", "stream", false), "remote");
+
+        // Stream 1: early frames emitted during subscribe request before response returns.
+        long handle1 = STREAM_HANDLE;
+        AtomicBoolean emittedEarly = new AtomicBoolean();
+        fake.requestHook = request -> {
+            if (request.getMessageCase() == FfiRequest.MessageCase.SUBSCRIBE_DATA_TRACK
+                    && emittedEarly.compareAndSet(false, true)) {
+                fake.emit(frameEvent(handle1, new byte[] {1}, 100L));
+                fake.emit(frameEvent(handle1, new byte[] {2}, 200L));
+            }
+        };
+        DataTrackStream stream1 = track.subscribe(
+                DataTrackStream.Options.builder().bufferSize(0).capacity(5).build());
+        SubscribeDataTrackRequest subscribeRequest = Phase5TestSupport
+                .lastRequest(fake, FfiRequest.MessageCase.SUBSCRIBE_DATA_TRACK)
+                .getSubscribeDataTrack();
+        assertThat(subscribeRequest.getTrackHandle()).isEqualTo(trackHandle);
+        assertThat(subscribeRequest.getOptions().getBufferSize()).isEqualTo(1);
+
+        DataTrackFrame first = stream1.nextFrame(Duration.ofSeconds(5)).orElseThrow();
+        DataTrackFrame second = stream1.nextFrame(Duration.ofSeconds(5)).orElseThrow();
+        assertThat(first.payload()).containsExactly(1);
+        assertThat(first.userTimestamp()).isEqualTo(100L);
+        assertThat(second.payload()).containsExactly(2);
+        assertThat(second.userTimestamp()).isEqualTo(200L);
+        stream1.close();
+        assertThat(fake.liveHandles).doesNotContain(handle1);
+
+        // Stream 2: bounded queue evicts the oldest frame, EOS error is non-droppable.
+        fake.requestHook = null;
+        long handle2 = nextStreamHandle;
+        DataTrackStream stream2 = track.subscribe(
+                DataTrackStream.Options.builder().capacity(2).build());
+        int readsBefore = fake.requestCount(FfiRequest.MessageCase.DATA_TRACK_STREAM_READ);
+        fake.emit(frameEvent(handle2, new byte[] {10}, null));
+        fake.emit(frameEvent(handle2, new byte[] {20}, null));
+        fake.emit(frameEvent(handle2, new byte[] {30}, null));
+        Phase5TestSupport.awaitCondition("backpressure frames processed",
+                () -> fake.requestCount(FfiRequest.MessageCase.DATA_TRACK_STREAM_READ)
+                        >= readsBefore + 3);
+        assertThat(stream2.nextFrame(Duration.ofSeconds(5)).orElseThrow().payload())
+                .containsExactly(20);
+        assertThat(stream2.nextFrame(Duration.ofSeconds(5)).orElseThrow().payload())
+                .containsExactly(30);
+        stream2.close();
+        assertThat(fake.liveHandles).doesNotContain(handle2);
+
+        // Stream 3: frame followed by error EOS -> frame preserved, then exception thrown.
+        long handle3 = nextStreamHandle;
+        DataTrackStream stream3 = track.subscribe(
+                DataTrackStream.Options.builder().capacity(1).build());
+        fake.emit(frameEvent(handle3, new byte[] {7}, 9L));
+        fake.emit(FfiEvent.newBuilder()
+                .setDataTrackStreamEvent(DataTrackStreamEvent.newBuilder()
+                        .setStreamHandle(handle3)
+                        .setEos(DataTrackStreamEOS.newBuilder()
+                                .setError(SubscribeDataTrackError.newBuilder()
+                                        .setCode(SubscribeDataTrackErrorCode
+                                                .SUBSCRIBE_DATA_TRACK_ERROR_CODE_INTERNAL)
+                                        .setMessage("stream-broken")
+                                        .buildPartial())
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("stream3 terminal error queued",
+                () -> stream3.isEnded() && !fake.liveHandles.contains(handle3));
+        assertThat(stream3.nextFrame(Duration.ofSeconds(5)).orElseThrow().payload())
+                .containsExactly(7);
+        assertThatThrownBy(() -> stream3.nextFrame(Duration.ofSeconds(5)))
+                .isInstanceOf(SubscribeDataTrackException.class)
+                .satisfies(error -> {
+                    SubscribeDataTrackException subError = (SubscribeDataTrackException) error;
+                    assertThat(subError.code()).isEqualTo(SubscribeDataTrackErrorCode
+                            .SUBSCRIBE_DATA_TRACK_ERROR_CODE_INTERNAL.getNumber());
+                    assertThat(subError.getMessage()).isEqualTo("stream-broken");
+                });
+        stream3.close();
+        assertThat(fake.liveHandles).doesNotContain(handle3);
+
+        // Stream 4: clean EOS preserves queued frame, iteration ends cleanly.
+        long handle4 = nextStreamHandle;
+        DataTrackStream stream4 = track.subscribe(
+                DataTrackStream.Options.builder().capacity(1).build());
+        fake.emit(frameEvent(handle4, new byte[] {9}, null));
+        fake.emit(FfiEvent.newBuilder()
+                .setDataTrackStreamEvent(DataTrackStreamEvent.newBuilder()
+                        .setStreamHandle(handle4)
+                        .setEos(DataTrackStreamEOS.getDefaultInstance())
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("stream4 ended",
+                () -> stream4.isEnded() && !fake.liveHandles.contains(handle4));
+        assertThat(stream4.nextFrame(Duration.ofSeconds(5)).orElseThrow().payload())
+                .containsExactly(9);
+        assertThat(stream4.nextFrame(Duration.ofSeconds(5))).isEmpty();
+        assertThat(stream4.iterator().hasNext()).isFalse();
+        stream4.close();
+
+        // Push listener path delivers future frames and isolates exceptions.
+        long handle5 = nextStreamHandle;
+        DataTrackStream stream5 = track.subscribe();
+        List<byte[]> pushed = new CopyOnWriteArrayList<>();
+        stream5.onFrame(frame -> {
+            throw new IllegalStateException("listener boom");
+        });
+        stream5.onFrame(frame -> pushed.add(frame.payload()));
+        fake.emit(frameEvent(handle5, new byte[] {42}, null));
+        Phase5TestSupport.awaitCondition("pushed frame delivered", () -> pushed.size() == 1);
+        assertThat(pushed.get(0)).containsExactly(42);
+        stream5.close();
+        assertThat(fake.liveHandles).doesNotContain(handle5);
+    }
+
+    @Test
+    void roomCloseCleansUpRemoteTracksAndStreams() throws Exception {
+        room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
+        long trackHandle = 5430L;
+        long streamHandle = 5431L;
+        fake.trackHandle(trackHandle);
+        nextStreamHandle = streamHandle;
+        AtomicReference<RemoteDataTrack> published = new AtomicReference<>();
+        room.onDataTrackPublished(published::set);
+
+        fake.emitRoomEvent(ROOM_HANDLE, RoomEvent.newBuilder()
+                .setDataTrackPublished(DataTrackPublished.newBuilder()
+                        .setTrack(OwnedRemoteDataTrack.newBuilder()
+                                .setHandle(Phase5TestSupport.handle(trackHandle))
+                                .setInfo(protoInfo("sid-cleanup", "sensors", false))
+                                .setPublisherIdentity("remote")
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("track published",
+                () -> published.get() != null);
+        DataTrackStream stream = published.get().subscribe();
+        assertThat(fake.liveHandles).contains(trackHandle, streamHandle);
+        assertThat(stream.isEnded()).isFalse();
+
+        room.close();
+        assertThat(stream.isEnded()).isTrue();
+        assertThat(fake.liveHandles).isEmpty();
+        assertThat(fake.unexpectedDrops).isEmpty();
+        assertThat(fake.allDrops).doesNotHaveDuplicates();
+    }
+
+    private static io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackInfo protoInfo(
+            String sid, String name, boolean e2ee) {
+        return io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackInfo.newBuilder()
+                .setSid(sid)
+                .setName(name)
+                .setUsesE2Ee(e2ee)
+                .buildPartial();
+    }
+
+    private static FfiEvent frameEvent(long streamHandle, byte[] payload, Long timestamp) {
+        io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackFrame.Builder frame =
+                io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackFrame.newBuilder()
+                        .setPayload(ByteString.copyFrom(payload));
+        if (timestamp != null) {
+            frame.setUserTimestamp(timestamp);
+        }
+        return FfiEvent.newBuilder()
+                .setDataTrackStreamEvent(DataTrackStreamEvent.newBuilder()
+                        .setStreamHandle(streamHandle)
+                        .setFrameReceived(DataTrackStreamFrameReceived.newBuilder()
+                                .setFrame(frame.buildPartial())
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial();
+    }
+}

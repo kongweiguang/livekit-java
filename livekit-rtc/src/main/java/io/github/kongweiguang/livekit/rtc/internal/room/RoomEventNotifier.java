@@ -8,6 +8,7 @@ import io.github.kongweiguang.livekit.rtc.DisconnectReason;
 import io.github.kongweiguang.livekit.rtc.data.DataPacket;
 import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
 import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
+import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionState;
 import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
 import io.github.kongweiguang.livekit.rtc.participant.Participant;
 import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
@@ -96,6 +97,20 @@ public interface RoomEventNotifier {
     }
 
     default void trackUnmuted(Participant participant, TrackPublication publication) {
+    }
+
+    default void e2eeStateChanged(Participant participant, EncryptionState state) {
+    }
+
+    default void participantEncryptionStatusChanged(
+            Participant participant, boolean isEncrypted) {
+    }
+
+    default void dataTrackPublished(
+            io.github.kongweiguang.livekit.rtc.data.RemoteDataTrack track) {
+    }
+
+    default void dataTrackUnpublished(String sid) {
     }
 
     default void activeSpeakersChanged(List<Participant> activeSpeakers) {
