@@ -10,7 +10,7 @@
     declared runtime dependencies (jna, protobuf-java, slf4j-api). No --enable-preview flag,
     no -Dlivekit.ffi.path system property and no LIVEKIT_LIB_PATH environment variable are
     used; the child process must extract the native library from the classified JAR.
-    The staged livekit-rtc-natives/src/main/resources directory is always removed afterwards.
+    The staged livekit-rtc-natives/staging directory is always removed afterwards.
 #>
 [CmdletBinding()]
 param(
@@ -21,7 +21,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-$stagingDir = Join-Path $root 'livekit-rtc-natives/src/main/resources'
+$stagingDir = Join-Path $root 'livekit-rtc-natives/staging'
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('livekit-packaged-consumer-' + [Guid]::NewGuid().ToString('N'))
 
 function Get-PomProperty {
@@ -45,6 +45,32 @@ function Get-NativeLibraryName {
         return 'liblivekit_ffi.dylib'
     }
     return 'liblivekit_ffi.so'
+}
+
+function Get-ZipEntries {
+    param([string]$ZipPath)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        return @($zip.Entries | ForEach-Object { $_.FullName })
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+function Assert-NoNativeBinaries {
+    param(
+        [string]$JarPath,
+        [string]$Description
+    )
+    if (-not (Test-Path -LiteralPath $JarPath -PathType Leaf)) {
+        throw "$Description JAR not found: $JarPath"
+    }
+    $entries = Get-ZipEntries -ZipPath $JarPath
+    $nativeEntries = @($entries | Where-Object { $_ -match '\.(dll|so|dylib)$' })
+    if ($nativeEntries.Count -gt 0) {
+        throw "$Description JAR $JarPath must not contain native binaries: $($nativeEntries -join ', ')"
+    }
 }
 
 function Resolve-Tool {
@@ -153,7 +179,7 @@ try {
         throw "Missing native download script: $downloadScript"
     }
     & $downloadScript -Platform $Platform -Stage
-    $stagedLibrary = Join-Path $stagingDir "META-INF/livekit-ffi/$Platform/$libraryName"
+    $stagedLibrary = Join-Path (Join-Path $stagingDir $Platform) $libraryName
     if (-not (Test-Path -LiteralPath $stagedLibrary -PathType Leaf)) {
         throw "Native staging failed; expected $stagedLibrary"
     }
@@ -172,6 +198,9 @@ try {
 
     $coreJar = Join-Path $root "livekit-rtc/target/livekit-rtc-$mvnVersion.jar"
     $nativesJar = Join-Path $root "livekit-rtc-natives/target/livekit-rtc-natives-$mvnVersion-$Platform.jar"
+    $unclassifiedNativesJar = Join-Path $root "livekit-rtc-natives/target/livekit-rtc-natives-$mvnVersion.jar"
+    $sourcesNativesJar = Join-Path $root "livekit-rtc-natives/target/livekit-rtc-natives-$mvnVersion-sources.jar"
+    $javadocNativesJar = Join-Path $root "livekit-rtc-natives/target/livekit-rtc-natives-$mvnVersion-javadoc.jar"
     if (-not (Test-Path -LiteralPath $coreJar -PathType Leaf)) {
         throw "Packaged core JAR not found: $coreJar"
     }
@@ -179,17 +208,16 @@ try {
         throw "Packaged natives JAR not found: $nativesJar"
     }
 
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = [System.IO.Compression.ZipFile]::OpenRead($nativesJar)
-    try {
-        $entries = @($zip.Entries | ForEach-Object { $_.FullName })
-    } finally {
-        $zip.Dispose()
-    }
     $expectedEntry = "META-INF/livekit-ffi/$Platform/$libraryName"
+    $entries = Get-ZipEntries -ZipPath $nativesJar
     if ($entries -notcontains $expectedEntry) {
         throw "Natives JAR $nativesJar does not contain $expectedEntry"
     }
+    Assert-NoNativeBinaries -JarPath $unclassifiedNativesJar -Description 'Unclassified natives'
+    Assert-NoNativeBinaries -JarPath $sourcesNativesJar -Description 'Natives sources'
+    Assert-NoNativeBinaries -JarPath $javadocNativesJar -Description 'Natives javadoc'
+    Write-Host "Verified classified natives JAR contains $expectedEntry"
+    Write-Host 'Verified unclassified, sources and javadoc natives JARs contain zero native binaries'
 
     Write-Host '=== 3. Resolve runtime dependencies ==='
     $m2Home = $env:USERPROFILE
@@ -281,8 +309,53 @@ try {
         throw "Expected classpath extraction of $libraryName under $consumerTmp, but no cached library was found"
     }
     Write-Host "Extracted native library: $($extracted[0].FullName)"
+
+    Write-Host '=== 6. Multi-profile native packaging verification ==='
+    $otherPlatforms = @(
+        @{ Classifier = 'linux-x86_64'; Library = 'liblivekit_ffi.so' },
+        @{ Classifier = 'linux-aarch64'; Library = 'liblivekit_ffi.so' },
+        @{ Classifier = 'macos-arm64'; Library = 'liblivekit_ffi.dylib' },
+        @{ Classifier = 'macos-x86_64'; Library = 'liblivekit_ffi.dylib' }
+    )
+    foreach ($target in $otherPlatforms) {
+        $dummyDir = Join-Path $stagingDir $target.Classifier
+        New-Item -ItemType Directory -Force -Path $dummyDir | Out-Null
+        $dummyPath = Join-Path $dummyDir $target.Library
+        $dummyBytes = [System.Text.Encoding]::ASCII.GetBytes("dummy-native-$($target.Classifier)")
+        [System.IO.File]::WriteAllBytes($dummyPath, $dummyBytes)
+    }
+    $allProfiles = 'natives-windows-x86_64,natives-linux-x86_64,natives-linux-aarch64,natives-macos-arm64,natives-macos-x86_64'
+    Invoke-Checked -FilePath $mvnw -Arguments @(
+        'package',
+        '-DskipTests',
+        '-pl',
+        'livekit-rtc-natives',
+        "-P$allProfiles"
+    ) -WorkingDirectory $root
+    $allClassifiers = @('windows-x86_64', 'linux-x86_64', 'linux-aarch64', 'macos-arm64', 'macos-x86_64')
+    foreach ($classifier in $allClassifiers) {
+        $classifierJar = Join-Path $root "livekit-rtc-natives/target/livekit-rtc-natives-$mvnVersion-$classifier.jar"
+        if (-not (Test-Path -LiteralPath $classifierJar -PathType Leaf)) {
+            throw "Multi-profile build did not produce classifier JAR: $classifierJar"
+        }
+        $classifierLibrary = Get-NativeLibraryName -TargetPlatform $classifier
+        $classifierEntries = Get-ZipEntries -ZipPath $classifierJar
+        $expectedClassifiedEntry = "META-INF/livekit-ffi/$classifier/$classifierLibrary"
+        if ($classifierEntries -notcontains $expectedClassifiedEntry) {
+            throw "Classifier JAR $classifierJar does not contain $expectedClassifiedEntry"
+        }
+        $nativeEntries = @($classifierEntries | Where-Object { $_ -match '\.(dll|so|dylib)$' })
+        if ($nativeEntries.Count -ne 1) {
+            throw "Classifier JAR $classifierJar must contain exactly one native entry, found: $($nativeEntries -join ', ')"
+        }
+    }
+    Assert-NoNativeBinaries -JarPath $unclassifiedNativesJar -Description 'Multi-profile unclassified natives'
+    Assert-NoNativeBinaries -JarPath $sourcesNativesJar -Description 'Multi-profile natives sources'
+    Assert-NoNativeBinaries -JarPath $javadocNativesJar -Description 'Multi-profile natives javadoc'
+    Write-Host 'Verified all 5 classifiers produce independent classified JARs with zero binaries in default/sources/javadoc JARs'
+
     $success = $true
-    Write-Host 'PACKAGED CONSUMER VERIFICATION PASSED'
+    Write-Host 'PACKAGED_CONSUMER_VERIFICATION PASSED'
 } finally {
     if (Test-Path -LiteralPath $stagingDir) {
         Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue

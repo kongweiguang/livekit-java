@@ -20,10 +20,13 @@ import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandleRegistry;
 import io.github.kongweiguang.livekit.rtc.internal.resource.OwnedHandleExtractor;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -35,9 +38,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -104,6 +109,17 @@ public final class FfiRuntime {
             new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Consumer<FfiEvent>> rpcInvocationRegistrations =
             new ConcurrentHashMap<>();
+    /**
+     * Serializes panic preparation (state transition + registry close +
+     * notification) with lifecycle cleanup so failure teardown never races
+     * notification drops.
+     */
+    private final Object failureGate = new Object();
+    private boolean failureInitialized;
+    /** Tracks serial lanes whose pending room/media tasks must drain pre-dispose. */
+    private final Object serialExecutorLock = new Object();
+    private final Set<SerialExecutor> serialExecutors =
+            Collections.newSetFromMap(new WeakHashMap<>());
     /**
      * Serializes media-stream registration against event routing so early
      * events emitted while a stream is still being opened are either staged
@@ -229,6 +245,7 @@ public final class FfiRuntime {
             disposeTransportOnce();
             applicationExecutor.shutdownNow();
             state.set(RuntimeState.FAILED);
+            markFailureInitialized();
             throw e;
         }
         if (!state.compareAndSet(RuntimeState.NEW, RuntimeState.RUNNING)) {
@@ -265,12 +282,33 @@ public final class FfiRuntime {
         requestGate.readLock().lock();
         try {
             ensureAdmitting();
-            byte[] responseBytes = transport.request(request.toByteArray());
-            try {
-                return FfiResponse.parseFrom(responseBytes);
-            } catch (InvalidProtocolBufferException e) {
-                throw new FfiException("Malformed FfiResponse from native FFI", e);
-            }
+            return parseResponse(transport.request(request.toByteArray()));
+        } finally {
+            requestGate.readLock().unlock();
+        }
+    }
+
+    /**
+     * Transactional synchronous submission for requests that transfer handle
+     * ownership to Rust via {@code take_handle()}. Runtime admission and request
+     * serialization complete before {@code consumedHandle} transitions
+     * {@code OWNED -> CONSUMED}, so any pre-submission failure leaves the
+     * handle owned and normally closeable/Cleaner-droppable.
+     */
+    public FfiResponse sendConsumingRequest(
+            FfiHandle consumedHandle, LongFunction<FfiRequest> requestFactory) {
+        Objects.requireNonNull(consumedHandle, "consumedHandle");
+        Objects.requireNonNull(requestFactory, "requestFactory");
+        ensureAdmitting();
+        requestGate.readLock().lock();
+        try {
+            ensureAdmitting();
+            FfiRequest request = Objects.requireNonNull(
+                    requestFactory.apply(consumedHandle.id()), "requestFactory returned null");
+            byte[] requestBytes = request.toByteArray();
+            byte[] responseBytes = consumedHandle.consumeForNativeCall(
+                    handleId -> transport.request(requestBytes));
+            return parseResponse(responseBytes);
         } finally {
             requestGate.readLock().unlock();
         }
@@ -287,6 +325,29 @@ public final class FfiRuntime {
             Function<FfiResponse, Long> responseAsyncIdExtractor,
             Function<FfiEvent, T> resultMapper,
             Consumer<FfiEvent> lateCancelCleanup) {
+        return sendAsyncRequest(
+                requestFactory,
+                expectedEvent,
+                responseAsyncIdExtractor,
+                resultMapper,
+                lateCancelCleanup,
+                null);
+    }
+
+    /**
+     * Ordered-delivery seam for room-bound async operations. When
+     * {@code orderedCallbackHandler} is non-null it runs synchronously on the
+     * control dispatcher thread before any user-facing completion or mapper
+     * scheduling, letting Wave 2 route callbacks into a room state lane in
+     * strict native FIFO order relative to RoomEvents.
+     */
+    public <T> CompletableFuture<T> sendAsyncRequest(
+            LongFunction<FfiRequest> requestFactory,
+            FfiEvent.MessageCase expectedEvent,
+            Function<FfiResponse, Long> responseAsyncIdExtractor,
+            Function<FfiEvent, T> resultMapper,
+            Consumer<FfiEvent> lateCancelCleanup,
+            Consumer<FfiEvent> orderedCallbackHandler) {
         Objects.requireNonNull(requestFactory, "requestFactory");
         Objects.requireNonNull(expectedEvent, "expectedEvent");
         Objects.requireNonNull(responseAsyncIdExtractor, "responseAsyncIdExtractor");
@@ -314,49 +375,168 @@ public final class FfiRuntime {
             } catch (RuntimeException factoryFailure) {
                 return CompletableFuture.failedFuture(factoryFailure);
             }
+            byte[] requestBytes;
+            try {
+                requestBytes = request.toByteArray();
+            } catch (RuntimeException serializationFailure) {
+                return CompletableFuture.failedFuture(serializationFailure);
+            }
 
             PendingOperation<T> operation;
             try {
                 operation = pendingOperations.register(
-                        asyncId, expectedEvent, resultMapper, lateCancelCleanup);
+                        asyncId, expectedEvent, resultMapper, lateCancelCleanup,
+                        orderedCallbackHandler);
             } catch (RuntimeException registrationFailure) {
                 return CompletableFuture.failedFuture(registrationFailure);
             }
 
             byte[] responseBytes;
             try {
-                responseBytes = transport.request(request.toByteArray());
+                responseBytes = transport.request(requestBytes);
             } catch (RuntimeException | Error submissionFailure) {
                 operation.rejectSubmission(submissionFailure);
                 return operation.future();
             }
 
-            FfiResponse response;
-            try {
-                response = FfiResponse.parseFrom(responseBytes);
-            } catch (InvalidProtocolBufferException parseFailure) {
-                operation.rejectSubmission(
-                        new FfiException("Malformed FfiResponse from native FFI", parseFailure));
-                return operation.future();
-            }
-
-            long returnedAsyncId;
-            try {
-                Long extracted = responseAsyncIdExtractor.apply(response);
-                if (extracted == null) {
-                    throw new FfiException("Response async_id extractor returned null");
-                }
-                returnedAsyncId = extracted;
-            } catch (RuntimeException extractorFailure) {
-                operation.rejectSubmission(extractorFailure);
-                return operation.future();
-            }
-
-            operation.acceptResponse(returnedAsyncId);
-            return operation.future();
+            return completeAsyncSubmissionResponse(
+                    operation, responseBytes, responseAsyncIdExtractor);
         } finally {
             requestGate.readLock().unlock();
         }
+    }
+
+    /**
+     * Transactional asynchronous submission for requests that transfer handle
+     * ownership to Rust via {@code take_handle()}. Admission, async slot
+     * reservation and request serialization all happen before
+     * {@code consumedHandle} transitions, and the handle is consumed at the
+     * exact native boundary right before {@code transport.request(...)}.
+     */
+    public <T> CompletableFuture<T> sendConsumingAsyncRequest(
+            FfiHandle consumedHandle,
+            BiFunction<Long, Long, FfiRequest> requestFactory,
+            FfiEvent.MessageCase expectedEvent,
+            Function<FfiResponse, Long> responseAsyncIdExtractor,
+            Function<FfiEvent, T> resultMapper,
+            Consumer<FfiEvent> lateCancelCleanup) {
+        return sendConsumingAsyncRequest(
+                consumedHandle,
+                requestFactory,
+                expectedEvent,
+                responseAsyncIdExtractor,
+                resultMapper,
+                lateCancelCleanup,
+                null);
+    }
+
+    /**
+     * Transactional consuming async submission with the ordered callback seam.
+     * {@code requestFactory} receives {@code (asyncId, handleId)}.
+     */
+    public <T> CompletableFuture<T> sendConsumingAsyncRequest(
+            FfiHandle consumedHandle,
+            BiFunction<Long, Long, FfiRequest> requestFactory,
+            FfiEvent.MessageCase expectedEvent,
+            Function<FfiResponse, Long> responseAsyncIdExtractor,
+            Function<FfiEvent, T> resultMapper,
+            Consumer<FfiEvent> lateCancelCleanup,
+            Consumer<FfiEvent> orderedCallbackHandler) {
+        Objects.requireNonNull(consumedHandle, "consumedHandle");
+        Objects.requireNonNull(requestFactory, "requestFactory");
+        Objects.requireNonNull(expectedEvent, "expectedEvent");
+        Objects.requireNonNull(responseAsyncIdExtractor, "responseAsyncIdExtractor");
+        Objects.requireNonNull(resultMapper, "resultMapper");
+
+        try {
+            ensureAdmitting();
+        } catch (RuntimeException rejected) {
+            return CompletableFuture.failedFuture(rejected);
+        }
+        requestGate.readLock().lock();
+        try {
+            try {
+                ensureAdmitting();
+            } catch (RuntimeException rejected) {
+                return CompletableFuture.failedFuture(rejected);
+            }
+
+            long asyncId = pendingOperations.nextAsyncId();
+            FfiRequest request;
+            try {
+                request = Objects.requireNonNull(
+                        requestFactory.apply(asyncId, consumedHandle.id()),
+                        "requestFactory returned null");
+            } catch (RuntimeException factoryFailure) {
+                return CompletableFuture.failedFuture(factoryFailure);
+            }
+            byte[] requestBytes;
+            try {
+                requestBytes = request.toByteArray();
+            } catch (RuntimeException serializationFailure) {
+                return CompletableFuture.failedFuture(serializationFailure);
+            }
+
+            PendingOperation<T> operation;
+            try {
+                operation = pendingOperations.register(
+                        asyncId, expectedEvent, resultMapper, lateCancelCleanup,
+                        orderedCallbackHandler);
+            } catch (RuntimeException registrationFailure) {
+                return CompletableFuture.failedFuture(registrationFailure);
+            }
+
+            byte[] responseBytes;
+            try {
+                responseBytes = consumedHandle.consumeForNativeCall(
+                        handleId -> transport.request(requestBytes));
+            } catch (RuntimeException | Error submissionFailure) {
+                operation.rejectSubmission(submissionFailure);
+                return operation.future();
+            }
+
+            return completeAsyncSubmissionResponse(
+                    operation, responseBytes, responseAsyncIdExtractor);
+        } finally {
+            requestGate.readLock().unlock();
+        }
+    }
+
+    private static FfiResponse parseResponse(byte[] responseBytes) {
+        try {
+            return FfiResponse.parseFrom(responseBytes);
+        } catch (InvalidProtocolBufferException e) {
+            throw new FfiException("Malformed FfiResponse from native FFI", e);
+        }
+    }
+
+    private <T> CompletableFuture<T> completeAsyncSubmissionResponse(
+            PendingOperation<T> operation,
+            byte[] responseBytes,
+            Function<FfiResponse, Long> responseAsyncIdExtractor) {
+        FfiResponse response;
+        try {
+            response = FfiResponse.parseFrom(responseBytes);
+        } catch (InvalidProtocolBufferException parseFailure) {
+            operation.rejectSubmission(
+                    new FfiException("Malformed FfiResponse from native FFI", parseFailure));
+            return operation.future();
+        }
+
+        long returnedAsyncId;
+        try {
+            Long extracted = responseAsyncIdExtractor.apply(response);
+            if (extracted == null) {
+                throw new FfiException("Response async_id extractor returned null");
+            }
+            returnedAsyncId = extracted;
+        } catch (RuntimeException extractorFailure) {
+            operation.rejectSubmission(extractorFailure);
+            return operation.future();
+        }
+
+        operation.acceptResponse(returnedAsyncId);
+        return operation.future();
     }
 
     /**
@@ -365,17 +545,38 @@ public final class FfiRuntime {
      * callbacks per room while staying off the control dispatcher thread.
      */
     public SerialExecutor newSerialExecutor() {
-        return new SerialExecutor(applicationExecutor);
+        SerialExecutor executor = new SerialExecutor(applicationExecutor);
+        synchronized (serialExecutorLock) {
+            serialExecutors.add(executor);
+        }
+        return executor;
+    }
+
+    /**
+     * Runs native memory/buffer operations under the same lifecycle admission
+     * and read-lock barrier as requests, so transport disposal cannot race an
+     * in-flight native memory read or allocation.
+     */
+    private <T> T withNativeAccess(Supplier<T> action) {
+        ensureAdmitting();
+        requestGate.readLock().lock();
+        try {
+            ensureAdmitting();
+            return action.get();
+        } finally {
+            requestGate.readLock().unlock();
+        }
     }
 
     /** Allocates a native buffer through the transport seam for async requests. */
     public NativeBuffer allocateBuffer(byte[] bytes) {
-        return transport.allocateBuffer(bytes);
+        Objects.requireNonNull(bytes, "bytes");
+        return withNativeAccess(() -> transport.allocateBuffer(bytes));
     }
 
     /** Copies bytes from native memory owned by an incoming event payload. */
     public byte[] readMemory(long address, int length) {
-        return transport.readMemory(address, length);
+        return withNativeAccess(() -> transport.readMemory(address, length));
     }
 
     /** Drops a single native handle id, logging failures without throwing. */
@@ -385,7 +586,9 @@ public final class FfiRuntime {
 
     /** Drops every owned handle carried by an {@link FfiEvent}. */
     public void dropOwnedHandles(FfiEvent event) {
-        OwnedHandleExtractor.dropEventHandles(event, transport);
+        for (long handleId : OwnedHandleExtractor.extractEventHandles(event)) {
+            dropRawHandle(handleId);
+        }
     }
 
     /**
@@ -403,12 +606,17 @@ public final class FfiRuntime {
 
     /** Drops every owned handle carried by a {@code RoomEvent}. */
     public void dropRoomEventHandles(RoomEvent roomEvent) {
-        OwnedHandleExtractor.dropRoomEventHandles(roomEvent, transport);
+        for (long handleId : OwnedHandleExtractor.extractRoomEventHandles(roomEvent)) {
+            dropRawHandle(handleId);
+        }
     }
 
     private void dropRawHandle(long handleId) {
         try {
-            transport.dropHandle(handleId);
+            withNativeAccess(() -> {
+                transport.dropHandle(handleId);
+                return null;
+            });
         } catch (Throwable t) {
             LOGGER.warn("Failed to drop owned FFI handle {}", handleId, t);
         }
@@ -434,7 +642,7 @@ public final class FfiRuntime {
         Objects.requireNonNull(listener, "listener");
         ensureRunningForRegistration();
         RoomRegistration registration =
-                new RoomRegistration(listener, onTerminalFailure, applicationExecutor);
+                new RoomRegistration(listener, onTerminalFailure, newSerialExecutor());
         RoomRegistration previous = roomRegistrations.putIfAbsent(roomHandle, registration);
         if (previous != null) {
             throw new IllegalStateException(
@@ -645,7 +853,7 @@ public final class FfiRuntime {
             Consumer<FfiEvent> handler,
             Consumer<Throwable> onTerminalFailure) {
         MediaRegistration registration =
-                new MediaRegistration(handler, onTerminalFailure, applicationExecutor);
+                new MediaRegistration(handler, onTerminalFailure, newSerialExecutor());
         synchronized (mediaStreamLock) {
             MediaRegistration previous =
                     mediaRegistrations.putIfAbsent(streamHandle, registration);
@@ -738,15 +946,58 @@ public final class FfiRuntime {
     }
 
     private void failRuntime(FfiPanicException error) {
-        if (!state.compareAndSet(RuntimeState.RUNNING, RuntimeState.FAILED)) {
-            LOGGER.warn("Ignoring runtime failure '{}' in state {}", error.getMessage(), state.get());
-            return;
+        synchronized (failureGate) {
+            if (!state.compareAndSet(RuntimeState.RUNNING, RuntimeState.FAILED)) {
+                LOGGER.warn(
+                        "Ignoring runtime failure '{}' in state {}",
+                        error.getMessage(), state.get());
+                return;
+            }
+            panicFailure = error;
+            LOGGER.error("LiveKit FFI runtime entering FAILED state: {}", error.getMessage());
+            // Close the pending registry atomically with the state transition so a
+            // sender that passed admission before FAILED cannot register a stranded
+            // operation afterwards.
+            pendingOperations.closeWithFailure(error);
+            notifyRegistrationsOfFailure(error);
+            dispatchPanicHandler(error);
+            failureInitialized = true;
+            failureGate.notifyAll();
         }
-        panicFailure = error;
-        LOGGER.error("LiveKit FFI runtime entering FAILED state: {}", error.getMessage());
-        pendingOperations.failAll(error);
-        notifyRegistrationsOfFailure(error);
-        dispatchPanicHandler(error);
+        // Never run dispatcher stop/join or transport disposal on the control or
+        // native callback thread; lifecycle executor serializes failure cleanup.
+        scheduleFailureCleanup();
+    }
+
+    private void markFailureInitialized() {
+        synchronized (failureGate) {
+            failureInitialized = true;
+            failureGate.notifyAll();
+        }
+    }
+
+    private void awaitFailureInitialized() {
+        synchronized (failureGate) {
+            while (!failureInitialized && state.get() == RuntimeState.FAILED) {
+                try {
+                    failureGate.wait();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+    }
+
+    private void scheduleFailureCleanup() {
+        LIFECYCLE_EXECUTOR.execute(() -> {
+            IN_LIFECYCLE.set(Boolean.TRUE);
+            try {
+                runShutdownSequence();
+            } finally {
+                IN_LIFECYCLE.remove();
+            }
+        });
     }
 
     private void notifyRegistrationsOfFailure(FfiPanicException error) {
@@ -865,31 +1116,60 @@ public final class FfiRuntime {
         } catch (Throwable t) {
             LOGGER.warn("Failed to stop FFI event dispatcher", t);
         }
-        pendingOperations.failAll(
+        pendingOperations.closeWithFailure(
                 new LiveKitException("LiveKit FFI runtime is shutting down"));
-        List<FfiEvent> staged;
-        synchronized (mediaStreamLock) {
-            staged = drainStagedMediaEventsLocked();
+        // Drain active room/media callback lanes before touching handle states
+        // or native memory. Never hold requestGate.writeLock while waiting on
+        // application callbacks that may still be exiting admitted work.
+        awaitActiveTasksDrained();
+        requestGate.writeLock().lock();
+        try {
+            List<FfiEvent> staged;
+            synchronized (mediaStreamLock) {
+                staged = drainStagedMediaEventsLocked();
+            }
+            for (FfiEvent event : staged) {
+                OwnedHandleExtractor.dropEventHandles(event, transport);
+            }
+            handleRegistry.invalidateAll();
+            disposeTransportOnce();
+        } finally {
+            requestGate.writeLock().unlock();
         }
-        for (FfiEvent event : staged) {
-            OwnedHandleExtractor.dropEventHandles(event, transport);
-        }
-        handleRegistry.invalidateAll();
-        disposeTransportOnce();
         applicationExecutor.shutdown();
         state.set(RuntimeState.CLOSED);
     }
 
     private void performFailureCleanup() {
+        awaitFailureInitialized();
         try {
             dispatcher.stopAndDrain();
         } catch (Throwable t) {
             LOGGER.warn("Failed to stop FFI event dispatcher during failure cleanup", t);
         }
-        pendingOperations.failAll(
-                new LiveKitException("LiveKit FFI runtime failed and is shutting down"));
-        handleRegistry.invalidateAll();
-        disposeTransportOnce();
+        FfiPanicException failure = panicFailure;
+        if (failure != null) {
+            pendingOperations.closeWithFailure(failure);
+        }
+        // First barrier drains requests/memory reads admitted before FAILED.
+        // The second barrier after active-task draining serializes handle
+        // invalidation and native dispose against any remaining reader.
+        waitForInFlightRequests();
+        awaitActiveTasksDrained();
+        requestGate.writeLock().lock();
+        try {
+            List<FfiEvent> staged;
+            synchronized (mediaStreamLock) {
+                staged = drainStagedMediaEventsLocked();
+            }
+            for (FfiEvent event : staged) {
+                OwnedHandleExtractor.dropEventHandles(event, transport);
+            }
+            handleRegistry.invalidateAll();
+            disposeTransportOnce();
+        } finally {
+            requestGate.writeLock().unlock();
+        }
         applicationExecutor.shutdown();
     }
 
@@ -897,9 +1177,50 @@ public final class FfiRuntime {
         requestGate.writeLock().lock();
         try {
             // Barrier: acquiring the write lock waits for all admitted read-lock
-            // holders to finish their synchronous transport call.
+            // holders to finish their synchronous transport call / memory access.
         } finally {
             requestGate.writeLock().unlock();
+        }
+    }
+
+    private void awaitActiveTasksDrained() {
+        while (true) {
+            List<SerialExecutor> snapshot;
+            synchronized (serialExecutorLock) {
+                snapshot = new ArrayList<>(serialExecutors);
+            }
+            boolean waited = false;
+            for (SerialExecutor executor : snapshot) {
+                if (!executor.isIdle()) {
+                    executor.awaitIdle();
+                    waited = true;
+                }
+            }
+            boolean allIdle = allSerialExecutorsIdle();
+            if (allIdle) {
+                if (!waited) {
+                    return;
+                }
+                // One stabilization pass catches callbacks that enqueued follow-up
+                // work while the previous pass was finishing.
+                Thread.yield();
+                if (allSerialExecutorsIdle()) {
+                    return;
+                }
+            } else {
+                Thread.yield();
+            }
+        }
+    }
+
+    private boolean allSerialExecutorsIdle() {
+        synchronized (serialExecutorLock) {
+            for (SerialExecutor executor : serialExecutors) {
+                if (!executor.isIdle()) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 
@@ -1039,10 +1360,10 @@ public final class FfiRuntime {
         private RoomRegistration(
                 Consumer<RoomEvent> listener,
                 Consumer<Throwable> onTerminalFailure,
-                ExecutorService applicationExecutor) {
+                SerialExecutor serialExecutor) {
             this.listener = listener;
             this.onTerminalFailure = onTerminalFailure;
-            this.serialExecutor = new SerialExecutor(applicationExecutor);
+            this.serialExecutor = serialExecutor;
         }
 
         private void dispatch(RoomEvent event) {
@@ -1078,10 +1399,10 @@ public final class FfiRuntime {
         private MediaRegistration(
                 Consumer<FfiEvent> handler,
                 Consumer<Throwable> onTerminalFailure,
-                ExecutorService applicationExecutor) {
+                SerialExecutor serialExecutor) {
             this.handler = handler;
             this.onTerminalFailure = onTerminalFailure;
-            this.serialExecutor = new SerialExecutor(applicationExecutor);
+            this.serialExecutor = serialExecutor;
         }
 
         private void dispatch(FfiEvent event) {

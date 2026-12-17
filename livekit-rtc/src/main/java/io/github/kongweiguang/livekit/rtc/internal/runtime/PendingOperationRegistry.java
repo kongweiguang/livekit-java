@@ -9,6 +9,8 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.FfiEvent;
 import io.github.kongweiguang.livekit.rtc.internal.resource.OwnedHandleExtractor;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -37,9 +39,11 @@ public final class PendingOperationRegistry {
     private final AtomicLong nextAsyncId = new AtomicLong(1L);
     private final AtomicInteger outstanding = new AtomicInteger();
     private final ConcurrentHashMap<Long, PendingOperation<?>> pending = new ConcurrentHashMap<>();
+    private final Object lifecycleLock = new Object();
     private final Executor applicationExecutor;
     private final FfiTransport transport;
     private final int maxOutstanding;
+    private volatile Throwable closedFailure;
 
     public PendingOperationRegistry(
             Executor applicationExecutor, FfiTransport transport, int maxOutstanding) {
@@ -74,6 +78,23 @@ public final class PendingOperationRegistry {
             FfiEvent.MessageCase expectedCase,
             Function<FfiEvent, T> mapper,
             Consumer<FfiEvent> lateCancelCleanup) {
+        return register(asyncId, expectedCase, mapper, lateCancelCleanup, null);
+    }
+
+    /**
+     * Extended registration with an optional ordered callback seam. The
+     * ordered handler runs synchronously on the control dispatcher thread
+     * before any user-facing future completion, preserving native FIFO order
+     * relative to room events. Registration is atomic with {@link
+     * #closeWithFailure(Throwable)}: once closed, no new operation can be
+     * registered and stranding is impossible.
+     */
+    public <T> PendingOperation<T> register(
+            long asyncId,
+            FfiEvent.MessageCase expectedCase,
+            Function<FfiEvent, T> mapper,
+            Consumer<FfiEvent> lateCancelCleanup,
+            Consumer<FfiEvent> orderedCallbackHandler) {
         if (asyncId <= 0L) {
             throw new IllegalArgumentException("asyncId must be positive: " + asyncId);
         }
@@ -83,14 +104,21 @@ public final class PendingOperationRegistry {
                 ? lateCancelCleanup
                 : event -> OwnedHandleExtractor.dropEventHandles(event, transport);
 
-        reserveSlot();
-        PendingOperation<T> operation = new PendingOperation<>(
-                this, asyncId, expectedCase, mapper, cleanup, transport);
-        if (pending.putIfAbsent(asyncId, operation) != null) {
-            releaseSlot();
-            throw new IllegalStateException("Duplicate async operation id " + asyncId);
+        synchronized (lifecycleLock) {
+            Throwable closed = closedFailure;
+            if (closed != null) {
+                throw closedFailureException(closed);
+            }
+            reserveSlot();
+            PendingOperation<T> operation = new PendingOperation<>(
+                    this, asyncId, expectedCase, mapper, cleanup, transport,
+                    orderedCallbackHandler);
+            if (pending.putIfAbsent(asyncId, operation) != null) {
+                releaseSlot();
+                throw new IllegalStateException("Duplicate async operation id " + asyncId);
+            }
+            return operation;
         }
-        return operation;
     }
 
     /**
@@ -111,6 +139,37 @@ public final class PendingOperationRegistry {
     }
 
     /**
+     * Atomically closes the registry with a terminal failure, fails every
+     * currently registered operation, and rejects all future registrations
+     * with that same failure. A sender that passed runtime admission before a
+     * panic/close can no longer register a stranded operation afterwards.
+     */
+    public void closeWithFailure(Throwable error) {
+        Objects.requireNonNull(error, "error");
+        List<PendingOperation<?>> toFail = new ArrayList<>();
+        synchronized (lifecycleLock) {
+            if (closedFailure != null) {
+                return;
+            }
+            closedFailure = error;
+            for (Long id : pending.keySet()) {
+                PendingOperation<?> operation = pending.remove(id);
+                if (operation != null) {
+                    toFail.add(operation);
+                }
+            }
+        }
+        for (PendingOperation<?> operation : toFail) {
+            operation.failWithoutRemove(error);
+        }
+    }
+
+    /** True once the registry has been closed with a terminal failure. */
+    public boolean isClosed() {
+        return closedFailure != null;
+    }
+
+    /**
      * Atomically fails every registered operation with {@code error}. Used on
      * runtime panic and graceful shutdown.
      */
@@ -123,6 +182,16 @@ public final class PendingOperationRegistry {
                 operation.failWithoutRemove(error);
             }
         }
+    }
+
+    private static RuntimeException closedFailureException(Throwable failure) {
+        if (failure instanceof RuntimeException runtimeException) {
+            return runtimeException;
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        return new LiveKitException("Pending operation registry is closed", failure);
     }
 
     /** Number of currently registered operations. */

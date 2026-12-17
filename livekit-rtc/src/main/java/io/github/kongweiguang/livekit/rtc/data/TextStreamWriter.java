@@ -167,22 +167,11 @@ public final class TextStreamWriter implements AutoCloseable {
     }
 
     private CompletableFuture<Void> sendClose(String reason) {
-        long handleId;
+        CompletableFuture<Void> future;
         try {
-            handleId = handle.withBorrow(id -> {
-                if (!handle.markConsumed()) {
-                    throw new IllegalStateException("Text stream handle is no longer owned");
-                }
-                return id;
-            });
-        } catch (IllegalStateException e) {
-            return CompletableFuture.failedFuture(new StreamException(
-                    "Text stream handle is closed; cannot send close request", e));
-        }
-        closeRoomResourceRegistration();
-        try {
-            return runtime.sendAsyncRequest(
-                    asyncId -> {
+            future = runtime.sendConsumingAsyncRequest(
+                    handle,
+                    (asyncId, handleId) -> {
                         TextStreamWriterCloseRequest.Builder builder =
                                 TextStreamWriterCloseRequest.newBuilder()
                                         .setWriterHandle(handleId)
@@ -206,9 +195,21 @@ public final class TextStreamWriter implements AutoCloseable {
                     },
                     event -> { });
         } catch (Throwable t) {
-            return CompletableFuture.failedFuture(
+            future = CompletableFuture.failedFuture(
                     new StreamException("Failed to close text stream", t));
         }
+        // Unregister only after the transactional submission boundary: closing
+        // the resource registration invokes onRoomClosed(), which must not
+        // close an OWNED handle before sendConsumingAsyncRequest consumes it.
+        closeRoomResourceRegistration();
+        future.whenComplete((ignored, error) -> {
+            // Pre-submission rejection leaves the handle OWNED; release it
+            // explicitly once the stream can never be closed natively.
+            if (error != null && handle.isOwned()) {
+                handle.close();
+            }
+        });
+        return future;
     }
 
     private void onRoomClosed() {

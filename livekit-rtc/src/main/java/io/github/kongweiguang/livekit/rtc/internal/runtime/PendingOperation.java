@@ -32,6 +32,7 @@ public final class PendingOperation<T> {
     private final FfiEvent.MessageCase expectedCase;
     private final Function<FfiEvent, T> mapper;
     private final Consumer<FfiEvent> lateCancelCleanup;
+    private final Consumer<FfiEvent> orderedCallbackHandler;
     private final FfiTransport transport;
     private final CompletableFuture<T> future = new CompletableFuture<>();
     private final AtomicBoolean terminal = new AtomicBoolean();
@@ -42,12 +43,14 @@ public final class PendingOperation<T> {
             FfiEvent.MessageCase expectedCase,
             Function<FfiEvent, T> mapper,
             Consumer<FfiEvent> lateCancelCleanup,
-            FfiTransport transport) {
+            FfiTransport transport,
+            Consumer<FfiEvent> orderedCallbackHandler) {
         this.registry = registry;
         this.asyncId = asyncId;
         this.expectedCase = expectedCase;
         this.mapper = mapper;
         this.lateCancelCleanup = lateCancelCleanup;
+        this.orderedCallbackHandler = orderedCallbackHandler;
         this.transport = transport;
     }
 
@@ -122,6 +125,19 @@ public final class PendingOperation<T> {
                 future.completeExceptionally(error);
             });
             return true;
+        }
+
+        if (orderedCallbackHandler != null) {
+            // Runs on the control dispatcher thread before user-facing
+            // completion so room-bound callbacks can be queued into the room
+            // state lane in exact native FIFO order relative to RoomEvents.
+            try {
+                orderedCallbackHandler.accept(event);
+            } catch (Throwable handlerFailure) {
+                LOGGER.error(
+                        "Ordered async callback handler failed for operation {}",
+                        asyncId, handlerFailure);
+            }
         }
 
         if (future.isCancelled()) {

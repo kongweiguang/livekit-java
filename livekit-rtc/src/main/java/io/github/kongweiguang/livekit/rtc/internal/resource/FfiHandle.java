@@ -125,6 +125,40 @@ public final class FfiHandle implements AutoCloseable {
     }
 
     /**
+     * Transactional native boundary for Rust {@code take_handle()} requests:
+     * verifies the handle is still owned, atomically moves it
+     * {@code OWNED -> CONSUMED}, suppresses the Cleaner fallback, and only
+     * then invokes {@code nativeCall} while holding the borrow lock. All
+     * Java-side admission/registration/request-building checks must have
+     * completed before calling this method so pre-submission failures leave
+     * the handle {@code OWNED} and individually droppable.
+     *
+     * <p>If {@code nativeCall} (the transport request) throws after native code
+     * was entered, the handle stays {@code CONSUMED}: Rust may already have
+     * taken ownership before reporting an error, so dropping it from Java
+     * could double-free.
+     */
+    public <T> T consumeForNativeCall(LongFunction<T> nativeCall) {
+        Objects.requireNonNull(nativeCall, "nativeCall");
+        borrowLock.readLock().lock();
+        try {
+            HandleState current = state.get();
+            if (current != HandleState.OWNED) {
+                throw new IllegalStateException(
+                        "FFI handle " + id + " is not owned (state=" + current + ")");
+            }
+            if (!state.compareAndSet(HandleState.OWNED, HandleState.CONSUMED)) {
+                throw new IllegalStateException("FFI handle " + id
+                        + " is no longer owned (state=" + state.get() + ")");
+            }
+            cleanable.clean();
+            return nativeCall.apply(id);
+        } finally {
+            borrowLock.readLock().unlock();
+        }
+    }
+
+    /**
      * Transitions {@code OWNED -> CONSUMED} for Rust {@code take_handle()}
      * requests. Suppresses the individual drop and cleaner fallback.
      *

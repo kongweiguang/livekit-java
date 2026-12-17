@@ -19,6 +19,7 @@ out/
 *.zip
 .ffi-cache/
 livekit-rtc-natives/src/main/resources/
+livekit-rtc-natives/staging/
 
 # Logs, temporary files and local secrets
 *.log

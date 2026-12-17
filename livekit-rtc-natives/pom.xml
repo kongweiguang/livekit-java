@@ -18,14 +18,61 @@
 
   <build>
     <resources>
-      <!-- Build-time staging directory; ignored by Git and optional for ordinary builds. -->
+      <!-- Native libraries are staged per classifier under staging/<classifier>/ and must never
+           be copied into the default unclassified JAR or its sources JAR. -->
       <resource>
         <directory>${project.basedir}/src/main/resources</directory>
-        <includes>
-          <include>META-INF/livekit-ffi/**</include>
-        </includes>
+        <excludes>
+          <exclude>META-INF/livekit-ffi/**</exclude>
+          <exclude>**/*.dll</exclude>
+          <exclude>**/*.so</exclude>
+          <exclude>**/*.dylib</exclude>
+        </excludes>
       </resource>
     </resources>
+
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-jar-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>default-jar</id>
+            <configuration>
+              <excludes>
+                <exclude>META-INF/livekit-ffi/**</exclude>
+                <exclude>**/*.dll</exclude>
+                <exclude>**/*.so</exclude>
+                <exclude>**/*.dylib</exclude>
+              </excludes>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-source-plugin</artifactId>
+        <version>3.4.0</version>
+        <configuration>
+          <excludes>
+            <exclude>META-INF/livekit-ffi/**</exclude>
+            <exclude>**/*.dll</exclude>
+            <exclude>**/*.so</exclude>
+            <exclude>**/*.dylib</exclude>
+          </excludes>
+        </configuration>
+      </plugin>
+
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-javadoc-plugin</artifactId>
+        <version>3.12.0</version>
+        <configuration>
+          <excludePackageNames>io.github.kongweiguang.livekit.rtc.internal:io.github.kongweiguang.livekit.rtc.internal.*</excludePackageNames>
+        </configuration>
+      </plugin>
+    </plugins>
   </build>
 
   <profiles>
@@ -35,16 +82,68 @@
         <plugins>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-enforcer-plugin</artifactId>
+            <version>3.6.3</version>
+            <executions>
+              <execution>
+                <id>require-native-windows-x86_64</id>
+                <phase>validate</phase>
+                <goals>
+                  <goal>enforce</goal>
+                </goals>
+                <configuration>
+                  <rules>
+                    <requireFilesExist>
+                      <files>
+                        <file>${project.basedir}/staging/windows-x86_64/livekit_ffi.dll</file>
+                      </files>
+                      <message>Missing staged native library for windows-x86_64: expected ${project.basedir}/staging/windows-x86_64/livekit_ffi.dll</message>
+                    </requireFilesExist>
+                  </rules>
+                  <fail>true</fail>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-resources-plugin</artifactId>
+            <version>3.4.0</version>
+            <executions>
+              <execution>
+                <id>stage-native-jar-windows-x86_64</id>
+                <phase>prepare-package</phase>
+                <goals>
+                  <goal>copy-resources</goal>
+                </goals>
+                <configuration>
+                  <outputDirectory>${project.build.directory}/native-jar-input/windows-x86_64</outputDirectory>
+                  <resources>
+                    <resource>
+                      <directory>${project.basedir}/staging/windows-x86_64</directory>
+                      <targetPath>META-INF/livekit-ffi/windows-x86_64</targetPath>
+                      <includes>
+                        <include>livekit_ffi.dll</include>
+                      </includes>
+                    </resource>
+                  </resources>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-jar-plugin</artifactId>
             <executions>
               <execution>
-                <id>attach-natives-jar</id>
+                <id>attach-natives-windows-x86_64</id>
                 <phase>package</phase>
                 <goals>
                   <goal>jar</goal>
                 </goals>
                 <configuration>
                   <classifier>windows-x86_64</classifier>
+                  <classesDirectory>${project.build.directory}/native-jar-input/windows-x86_64</classesDirectory>
                   <includes>
                     <include>META-INF/livekit-ffi/windows-x86_64/**</include>
                   </includes>
@@ -62,16 +161,68 @@
         <plugins>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-enforcer-plugin</artifactId>
+            <version>3.6.3</version>
+            <executions>
+              <execution>
+                <id>require-native-linux-x86_64</id>
+                <phase>validate</phase>
+                <goals>
+                  <goal>enforce</goal>
+                </goals>
+                <configuration>
+                  <rules>
+                    <requireFilesExist>
+                      <files>
+                        <file>${project.basedir}/staging/linux-x86_64/liblivekit_ffi.so</file>
+                      </files>
+                      <message>Missing staged native library for linux-x86_64: expected ${project.basedir}/staging/linux-x86_64/liblivekit_ffi.so</message>
+                    </requireFilesExist>
+                  </rules>
+                  <fail>true</fail>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-resources-plugin</artifactId>
+            <version>3.4.0</version>
+            <executions>
+              <execution>
+                <id>stage-native-jar-linux-x86_64</id>
+                <phase>prepare-package</phase>
+                <goals>
+                  <goal>copy-resources</goal>
+                </goals>
+                <configuration>
+                  <outputDirectory>${project.build.directory}/native-jar-input/linux-x86_64</outputDirectory>
+                  <resources>
+                    <resource>
+                      <directory>${project.basedir}/staging/linux-x86_64</directory>
+                      <targetPath>META-INF/livekit-ffi/linux-x86_64</targetPath>
+                      <includes>
+                        <include>liblivekit_ffi.so</include>
+                      </includes>
+                    </resource>
+                  </resources>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-jar-plugin</artifactId>
             <executions>
               <execution>
-                <id>attach-natives-jar</id>
+                <id>attach-natives-linux-x86_64</id>
                 <phase>package</phase>
                 <goals>
                   <goal>jar</goal>
                 </goals>
                 <configuration>
                   <classifier>linux-x86_64</classifier>
+                  <classesDirectory>${project.build.directory}/native-jar-input/linux-x86_64</classesDirectory>
                   <includes>
                     <include>META-INF/livekit-ffi/linux-x86_64/**</include>
                   </includes>
@@ -89,16 +240,68 @@
         <plugins>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-enforcer-plugin</artifactId>
+            <version>3.6.3</version>
+            <executions>
+              <execution>
+                <id>require-native-linux-aarch64</id>
+                <phase>validate</phase>
+                <goals>
+                  <goal>enforce</goal>
+                </goals>
+                <configuration>
+                  <rules>
+                    <requireFilesExist>
+                      <files>
+                        <file>${project.basedir}/staging/linux-aarch64/liblivekit_ffi.so</file>
+                      </files>
+                      <message>Missing staged native library for linux-aarch64: expected ${project.basedir}/staging/linux-aarch64/liblivekit_ffi.so</message>
+                    </requireFilesExist>
+                  </rules>
+                  <fail>true</fail>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-resources-plugin</artifactId>
+            <version>3.4.0</version>
+            <executions>
+              <execution>
+                <id>stage-native-jar-linux-aarch64</id>
+                <phase>prepare-package</phase>
+                <goals>
+                  <goal>copy-resources</goal>
+                </goals>
+                <configuration>
+                  <outputDirectory>${project.build.directory}/native-jar-input/linux-aarch64</outputDirectory>
+                  <resources>
+                    <resource>
+                      <directory>${project.basedir}/staging/linux-aarch64</directory>
+                      <targetPath>META-INF/livekit-ffi/linux-aarch64</targetPath>
+                      <includes>
+                        <include>liblivekit_ffi.so</include>
+                      </includes>
+                    </resource>
+                  </resources>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-jar-plugin</artifactId>
             <executions>
               <execution>
-                <id>attach-natives-jar</id>
+                <id>attach-natives-linux-aarch64</id>
                 <phase>package</phase>
                 <goals>
                   <goal>jar</goal>
                 </goals>
                 <configuration>
                   <classifier>linux-aarch64</classifier>
+                  <classesDirectory>${project.build.directory}/native-jar-input/linux-aarch64</classesDirectory>
                   <includes>
                     <include>META-INF/livekit-ffi/linux-aarch64/**</include>
                   </includes>
@@ -116,16 +319,68 @@
         <plugins>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-enforcer-plugin</artifactId>
+            <version>3.6.3</version>
+            <executions>
+              <execution>
+                <id>require-native-macos-arm64</id>
+                <phase>validate</phase>
+                <goals>
+                  <goal>enforce</goal>
+                </goals>
+                <configuration>
+                  <rules>
+                    <requireFilesExist>
+                      <files>
+                        <file>${project.basedir}/staging/macos-arm64/liblivekit_ffi.dylib</file>
+                      </files>
+                      <message>Missing staged native library for macos-arm64: expected ${project.basedir}/staging/macos-arm64/liblivekit_ffi.dylib</message>
+                    </requireFilesExist>
+                  </rules>
+                  <fail>true</fail>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-resources-plugin</artifactId>
+            <version>3.4.0</version>
+            <executions>
+              <execution>
+                <id>stage-native-jar-macos-arm64</id>
+                <phase>prepare-package</phase>
+                <goals>
+                  <goal>copy-resources</goal>
+                </goals>
+                <configuration>
+                  <outputDirectory>${project.build.directory}/native-jar-input/macos-arm64</outputDirectory>
+                  <resources>
+                    <resource>
+                      <directory>${project.basedir}/staging/macos-arm64</directory>
+                      <targetPath>META-INF/livekit-ffi/macos-arm64</targetPath>
+                      <includes>
+                        <include>liblivekit_ffi.dylib</include>
+                      </includes>
+                    </resource>
+                  </resources>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-jar-plugin</artifactId>
             <executions>
               <execution>
-                <id>attach-natives-jar</id>
+                <id>attach-natives-macos-arm64</id>
                 <phase>package</phase>
                 <goals>
                   <goal>jar</goal>
                 </goals>
                 <configuration>
                   <classifier>macos-arm64</classifier>
+                  <classesDirectory>${project.build.directory}/native-jar-input/macos-arm64</classesDirectory>
                   <includes>
                     <include>META-INF/livekit-ffi/macos-arm64/**</include>
                   </includes>
@@ -143,16 +398,68 @@
         <plugins>
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-enforcer-plugin</artifactId>
+            <version>3.6.3</version>
+            <executions>
+              <execution>
+                <id>require-native-macos-x86_64</id>
+                <phase>validate</phase>
+                <goals>
+                  <goal>enforce</goal>
+                </goals>
+                <configuration>
+                  <rules>
+                    <requireFilesExist>
+                      <files>
+                        <file>${project.basedir}/staging/macos-x86_64/liblivekit_ffi.dylib</file>
+                      </files>
+                      <message>Missing staged native library for macos-x86_64: expected ${project.basedir}/staging/macos-x86_64/liblivekit_ffi.dylib</message>
+                    </requireFilesExist>
+                  </rules>
+                  <fail>true</fail>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-resources-plugin</artifactId>
+            <version>3.4.0</version>
+            <executions>
+              <execution>
+                <id>stage-native-jar-macos-x86_64</id>
+                <phase>prepare-package</phase>
+                <goals>
+                  <goal>copy-resources</goal>
+                </goals>
+                <configuration>
+                  <outputDirectory>${project.build.directory}/native-jar-input/macos-x86_64</outputDirectory>
+                  <resources>
+                    <resource>
+                      <directory>${project.basedir}/staging/macos-x86_64</directory>
+                      <targetPath>META-INF/livekit-ffi/macos-x86_64</targetPath>
+                      <includes>
+                        <include>liblivekit_ffi.dylib</include>
+                      </includes>
+                    </resource>
+                  </resources>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-jar-plugin</artifactId>
             <executions>
               <execution>
-                <id>attach-natives-jar</id>
+                <id>attach-natives-macos-x86_64</id>
                 <phase>package</phase>
                 <goals>
                   <goal>jar</goal>
                 </goals>
                 <configuration>
                   <classifier>macos-x86_64</classifier>
+                  <classesDirectory>${project.build.directory}/native-jar-input/macos-x86_64</classesDirectory>
                   <includes>
                     <include>META-INF/livekit-ffi/macos-x86_64/**</include>
                   </includes>

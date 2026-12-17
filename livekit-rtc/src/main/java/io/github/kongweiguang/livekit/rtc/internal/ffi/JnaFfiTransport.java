@@ -14,6 +14,7 @@ import java.lang.ref.Reference;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,6 +50,14 @@ public final class JnaFfiTransport implements FfiTransport {
     private final LiveKitFfi library;
     private final LiveKitFfi.FfiEventCallback callback;
     private final Object lifecycleLock = new Object();
+    /**
+     * Transport-level lifecycle barrier: every native call holds the read lock
+     * while dispose requires the write lock, so direct transport users (and
+     * FfiHandle/Cleaner drops) can never enter native code concurrently with
+     * or after {@code livekit_ffi_dispose()}. Runtime-level barriers remain
+     * the primary admission gate.
+     */
+    private final ReentrantReadWriteLock lifecycleGate = new ReentrantReadWriteLock();
 
     private volatile Consumer<byte[]> eventConsumer;
     private volatile boolean initialized;
@@ -99,16 +108,21 @@ public final class JnaFfiTransport implements FfiTransport {
             if (initialized) {
                 throw new IllegalStateException("FfiTransport is already initialized");
             }
-            // Publish the consumer before entering native code: the runtime may emit
-            // logs or callbacks synchronously from inside livekit_ffi_initialize.
-            this.eventConsumer = eventCallback;
+            lifecycleGate.writeLock().lock();
             try {
-                library.livekit_ffi_initialize(
-                        callback, captureLogs ? RUST_BOOL_TRUE : RUST_BOOL_FALSE, sdk, sdkVersion);
-                this.initialized = true;
-            } catch (RuntimeException | Error e) {
-                this.eventConsumer = null;
-                throw e;
+                // Publish the consumer before entering native code: the runtime may emit
+                // logs or callbacks synchronously from inside livekit_ffi_initialize.
+                this.eventConsumer = eventCallback;
+                try {
+                    library.livekit_ffi_initialize(
+                            callback, captureLogs ? RUST_BOOL_TRUE : RUST_BOOL_FALSE, sdk, sdkVersion);
+                    this.initialized = true;
+                } catch (RuntimeException | Error e) {
+                    this.eventConsumer = null;
+                    throw e;
+                }
+            } finally {
+                lifecycleGate.writeLock().unlock();
             }
         }
     }
@@ -116,73 +130,83 @@ public final class JnaFfiTransport implements FfiTransport {
     @Override
     public byte[] request(byte[] requestBytes) {
         Objects.requireNonNull(requestBytes, "requestBytes");
-        if (!initialized) {
-            throw new IllegalStateException("FfiTransport is not initialized");
-        }
-        if (disposed) {
-            throw new IllegalStateException("FfiTransport is already disposed");
-        }
-
-        int requestLength = requestBytes.length;
-        // Rust creates a slice from this pointer even when len == 0; a null pointer
-        // would be UB, so always allocate at least one byte.
-        Memory requestMemory = new Memory(Math.max(1L, requestLength));
-        if (requestLength > 0) {
-            requestMemory.write(0L, requestBytes, 0, requestLength);
-        }
-
-        PointerByReference responsePtr = new PointerByReference();
-        SizeTByReference responseLen = new SizeTByReference(SizeT.ZERO);
-
-        long handleId;
+        lifecycleGate.readLock().lock();
         try {
-            handleId = library.livekit_ffi_request(
-                    requestMemory, new SizeT(requestLength), responsePtr, responseLen);
-        } finally {
-            // The native call is synchronous, but GC may still move collection before
-            // the native frame has finished reading the request buffer.
-            Reference.reachabilityFence(requestMemory);
-        }
+            if (!initialized) {
+                throw new IllegalStateException("FfiTransport is not initialized");
+            }
+            if (disposed) {
+                throw new IllegalStateException("FfiTransport is already disposed");
+            }
 
-        if (handleId == INVALID_HANDLE) {
-            throw new FfiException("Native livekit-ffi rejected request (INVALID_HANDLE)");
-        }
+            int requestLength = requestBytes.length;
+            // Rust creates a slice from this pointer even when len == 0; a null pointer
+            // would be UB, so always allocate at least one byte.
+            Memory requestMemory = new Memory(Math.max(1L, requestLength));
+            if (requestLength > 0) {
+                requestMemory.write(0L, requestBytes, 0, requestLength);
+            }
 
-        byte[] response;
-        RuntimeException readFailure = null;
-        try {
-            response = readResponse(responsePtr, responseLen, handleId);
-        } catch (RuntimeException e) {
-            readFailure = e;
-            throw e;
-        } finally {
+            PointerByReference responsePtr = new PointerByReference();
+            SizeTByReference responseLen = new SizeTByReference(SizeT.ZERO);
+
+            long handleId;
             try {
-                dropHandle(handleId);
-            } catch (RuntimeException dropFailure) {
-                if (readFailure != null) {
-                    readFailure.addSuppressed(dropFailure);
-                } else {
-                    throw dropFailure;
+                handleId = library.livekit_ffi_request(
+                        requestMemory, new SizeT(requestLength), responsePtr, responseLen);
+            } finally {
+                // The native call is synchronous, but GC may still move collection before
+                // the native frame has finished reading the request buffer.
+                Reference.reachabilityFence(requestMemory);
+            }
+
+            if (handleId == INVALID_HANDLE) {
+                throw new FfiException("Native livekit-ffi rejected request (INVALID_HANDLE)");
+            }
+
+            byte[] response;
+            RuntimeException readFailure = null;
+            try {
+                response = readResponse(responsePtr, responseLen, handleId);
+            } catch (RuntimeException e) {
+                readFailure = e;
+                throw e;
+            } finally {
+                try {
+                    dropHandle(handleId);
+                } catch (RuntimeException dropFailure) {
+                    if (readFailure != null) {
+                        readFailure.addSuppressed(dropFailure);
+                    } else {
+                        throw dropFailure;
+                    }
                 }
             }
+            return response;
+        } finally {
+            lifecycleGate.readLock().unlock();
         }
-        return response;
     }
 
     @Override
     public NativeBuffer allocateBuffer(byte[] bytes) {
         Objects.requireNonNull(bytes, "bytes");
-        if (disposed) {
-            throw new IllegalStateException("FfiTransport is already disposed");
+        lifecycleGate.readLock().lock();
+        try {
+            if (disposed) {
+                throw new IllegalStateException("FfiTransport is already disposed");
+            }
+            int length = bytes.length;
+            // Match the request contract: Rust may form a slice from this pointer
+            // even when data_len is zero, so never allocate a zero-byte block.
+            Memory memory = new Memory(Math.max(1L, length));
+            if (length > 0) {
+                memory.write(0L, bytes, 0, length);
+            }
+            return new JnaNativeBuffer(memory, length);
+        } finally {
+            lifecycleGate.readLock().unlock();
         }
-        int length = bytes.length;
-        // Match the request contract: Rust may form a slice from this pointer
-        // even when data_len is zero, so never allocate a zero-byte block.
-        Memory memory = new Memory(Math.max(1L, length));
-        if (length > 0) {
-            memory.write(0L, bytes, 0, length);
-        }
-        return new JnaNativeBuffer(memory, length);
     }
 
     @Override
@@ -190,25 +214,35 @@ public final class JnaFfiTransport implements FfiTransport {
         if (length < 0) {
             throw new IllegalArgumentException("length must be non-negative: " + length);
         }
-        if (disposed) {
-            throw new IllegalStateException("FfiTransport is already disposed");
+        lifecycleGate.readLock().lock();
+        try {
+            if (disposed) {
+                throw new IllegalStateException("FfiTransport is already disposed");
+            }
+            if (length == 0) {
+                return new byte[0];
+            }
+            if (address == 0L) {
+                throw new IllegalArgumentException(
+                        "Native address must be non-zero when reading " + length + " bytes");
+            }
+            return new Pointer(address).getByteArray(0, length);
+        } finally {
+            lifecycleGate.readLock().unlock();
         }
-        if (length == 0) {
-            return new byte[0];
-        }
-        if (address == 0L) {
-            throw new IllegalArgumentException(
-                    "Native address must be non-zero when reading " + length + " bytes");
-        }
-        return new Pointer(address).getByteArray(0, length);
     }
 
     @Override
     public boolean dropHandle(long handleId) {
-        if (handleId == INVALID_HANDLE || disposed) {
-            return false;
+        lifecycleGate.readLock().lock();
+        try {
+            if (handleId == INVALID_HANDLE || disposed) {
+                return false;
+            }
+            return library.livekit_ffi_drop_handle(handleId) != 0;
+        } finally {
+            lifecycleGate.readLock().unlock();
         }
-        return library.livekit_ffi_drop_handle(handleId) != 0;
     }
 
     @Override
@@ -217,11 +251,16 @@ public final class JnaFfiTransport implements FfiTransport {
             if (disposed) {
                 return;
             }
-            disposed = true;
-            eventConsumer = null;
-            if (initialized) {
-                initialized = false;
-                library.livekit_ffi_dispose();
+            lifecycleGate.writeLock().lock();
+            try {
+                disposed = true;
+                eventConsumer = null;
+                if (initialized) {
+                    initialized = false;
+                    library.livekit_ffi_dispose();
+                }
+            } finally {
+                lifecycleGate.writeLock().unlock();
             }
         }
     }

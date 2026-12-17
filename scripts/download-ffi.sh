@@ -113,9 +113,11 @@ mkdir -p "${CACHE_DIR}"
 
 TMP_DOWNLOAD=""
 EXTRACT_DIR=""
+TMP_LIBRARY=""
 cleanup() {
   [ -n "${TMP_DOWNLOAD}" ] && rm -f "${TMP_DOWNLOAD}" || true
   [ -n "${EXTRACT_DIR}" ] && rm -rf "${EXTRACT_DIR}" || true
+  [ -n "${TMP_LIBRARY}" ] && rm -f "${TMP_LIBRARY}" || true
 }
 trap cleanup EXIT
 
@@ -154,34 +156,53 @@ if [ "${ARCHIVE_VERIFIED}" -eq 0 ]; then
   echo "Verified SHA-256: ${EXPECTED_SHA}"
 fi
 
-if [ ! -f "${LIBRARY_PATH}" ]; then
-  EXTRACT_DIR="${CACHE_DIR}/.extract.$$"
-  rm -rf "${EXTRACT_DIR}"
-  mkdir -p "${EXTRACT_DIR}"
-  if command -v unzip >/dev/null 2>&1; then
-    unzip -q -o "${ARCHIVE_PATH}" -d "${EXTRACT_DIR}"
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -m zipfile -e "${ARCHIVE_PATH}" "${EXTRACT_DIR}"
-  else
-    echo "Neither unzip nor python3 is available for extraction." >&2
-    exit 1
-  fi
-  FOUND_LIB="$(find "${EXTRACT_DIR}" -type f -name "${LIBRARY_NAME}" | head -n 1 || true)"
-  if [ -z "${FOUND_LIB}" ]; then
-    echo "Native library '${LIBRARY_NAME}' not found in archive ${ASSET_NAME}." >&2
-    find "${EXTRACT_DIR}" -type f >&2 || true
-    exit 1
-  fi
-  cp -f "${FOUND_LIB}" "${LIBRARY_PATH}"
-  rm -rf "${EXTRACT_DIR}"
-  EXTRACT_DIR=""
-  echo "Extracted native library: ${LIBRARY_PATH}"
+# Always extract the trusted library bytes from the SHA-256-verified archive
+# and compare them against any existing extracted file. A cached library is
+# never trusted solely because the file exists; corruption is repaired.
+EXTRACT_DIR="${CACHE_DIR}/.extract.$$"
+rm -rf "${EXTRACT_DIR}"
+mkdir -p "${EXTRACT_DIR}"
+if command -v unzip >/dev/null 2>&1; then
+  unzip -q -o "${ARCHIVE_PATH}" -d "${EXTRACT_DIR}"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -m zipfile -e "${ARCHIVE_PATH}" "${EXTRACT_DIR}"
 else
-  echo "Using cached native library: ${LIBRARY_PATH}"
+  echo "Neither unzip nor python3 is available for extraction." >&2
+  exit 1
+fi
+FOUND_LIB="$(find "${EXTRACT_DIR}" -type f -name "${LIBRARY_NAME}" | head -n 1 || true)"
+if [ -z "${FOUND_LIB}" ]; then
+  echo "Native library '${LIBRARY_NAME}' not found in archive ${ASSET_NAME}." >&2
+  find "${EXTRACT_DIR}" -type f >&2 || true
+  exit 1
+fi
+TMP_LIBRARY="${CACHE_DIR}/.${LIBRARY_NAME}.verify.$$"
+rm -f "${TMP_LIBRARY}"
+cp -f "${FOUND_LIB}" "${TMP_LIBRARY}"
+rm -rf "${EXTRACT_DIR}"
+EXTRACT_DIR=""
+EXTRACTED_SHA="$(sha256_file "${TMP_LIBRARY}" | tr '[:upper:]' '[:lower:]')"
+NEEDS_REPLACE=1
+if [ -f "${LIBRARY_PATH}" ]; then
+  EXISTING_SHA="$(sha256_file "${LIBRARY_PATH}" | tr '[:upper:]' '[:lower:]')"
+  if [ "${EXISTING_SHA}" = "${EXTRACTED_SHA}" ]; then
+    NEEDS_REPLACE=0
+    echo "Verified cached native library against archive: ${LIBRARY_PATH}"
+  else
+    echo "Cached native library checksum mismatch, repairing: ${LIBRARY_PATH}" >&2
+  fi
+fi
+if [ "${NEEDS_REPLACE}" -eq 1 ]; then
+  mv -f "${TMP_LIBRARY}" "${LIBRARY_PATH}"
+  TMP_LIBRARY=""
+  echo "Extracted verified native library: ${LIBRARY_PATH}"
+else
+  rm -f "${TMP_LIBRARY}"
+  TMP_LIBRARY=""
 fi
 
 if [ "${STAGE}" -eq 1 ]; then
-  STAGE_DIR="${ROOT_DIR}/livekit-rtc-natives/src/main/resources/META-INF/livekit-ffi/${PLATFORM}"
+  STAGE_DIR="${ROOT_DIR}/livekit-rtc-natives/staging/${PLATFORM}"
   mkdir -p "${STAGE_DIR}"
   cp -f "${LIBRARY_PATH}" "${STAGE_DIR}/${LIBRARY_NAME}"
   echo "Staged native library: ${STAGE_DIR}/${LIBRARY_NAME}"

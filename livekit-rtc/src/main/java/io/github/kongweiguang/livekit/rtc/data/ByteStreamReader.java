@@ -162,14 +162,15 @@ public final class ByteStreamReader implements AutoCloseable, Iterable<byte[]> {
      * iteration or {@link #writeToFile(Path, String)}.
      */
     public CompletableFuture<byte[]> readAll() {
-        long handleId;
         try {
             synchronized (modeLock) {
                 if (mode != Mode.NONE) {
                     return CompletableFuture.failedFuture(
                             new StreamException("Reader is already being consumed"));
                 }
-                handleId = consumeNativeHandle();
+                if (!handle.isOwned()) {
+                    return CompletableFuture.failedFuture(new StreamException("Reader is closed"));
+                }
                 mode = Mode.READ_ALL;
             }
         } catch (Throwable t) {
@@ -177,8 +178,9 @@ public final class ByteStreamReader implements AutoCloseable, Iterable<byte[]> {
         }
         CompletableFuture<byte[]> future;
         try {
-            future = runtime.sendAsyncRequest(
-                    asyncId -> FfiRequest.newBuilder()
+            future = runtime.sendConsumingAsyncRequest(
+                    handle,
+                    (asyncId, handleId) -> FfiRequest.newBuilder()
                             .setByteReadAll(ByteStreamReaderReadAllRequest.newBuilder()
                                     .setReaderHandle(handleId)
                                     .setRequestAsyncId(asyncId)
@@ -211,14 +213,15 @@ public final class ByteStreamReader implements AutoCloseable, Iterable<byte[]> {
      * @param nameOverride optional filename override, or {@code null} to infer
      */
     public CompletableFuture<Path> writeToFile(Path directory, String nameOverride) {
-        long handleId;
         try {
             synchronized (modeLock) {
                 if (mode != Mode.NONE) {
                     return CompletableFuture.failedFuture(
                             new StreamException("Reader is already being consumed"));
                 }
-                handleId = consumeNativeHandle();
+                if (!handle.isOwned()) {
+                    return CompletableFuture.failedFuture(new StreamException("Reader is closed"));
+                }
                 mode = Mode.WRITE_TO_FILE;
             }
         } catch (Throwable t) {
@@ -226,8 +229,9 @@ public final class ByteStreamReader implements AutoCloseable, Iterable<byte[]> {
         }
         CompletableFuture<Path> future;
         try {
-            future = runtime.sendAsyncRequest(
-                    asyncId -> {
+            future = runtime.sendConsumingAsyncRequest(
+                    handle,
+                    (asyncId, handleId) -> {
                         ByteStreamReaderWriteToFileRequest.Builder builder =
                                 ByteStreamReaderWriteToFileRequest.newBuilder()
                                         .setReaderHandle(handleId)
@@ -346,7 +350,6 @@ public final class ByteStreamReader implements AutoCloseable, Iterable<byte[]> {
     }
 
     private boolean ensureIncrementalStarted() {
-        long handleId;
         synchronized (modeLock) {
             if (mode == Mode.INCREMENTAL) {
                 return true;
@@ -357,9 +360,11 @@ public final class ByteStreamReader implements AutoCloseable, Iterable<byte[]> {
             if (closed.get()) {
                 return false;
             }
-            handleId = consumeNativeHandle();
+            if (!handle.isOwned()) {
+                throw new StreamException("Reader is closed");
+            }
             try {
-                runtime.sendRequest(FfiRequest.newBuilder()
+                runtime.sendConsumingRequest(handle, handleId -> FfiRequest.newBuilder()
                         .setByteReadIncremental(
                                 io.github.kongweiguang.livekit.rtc.internal.proto
                                         .ByteStreamReaderReadIncrementalRequest.newBuilder()
@@ -371,25 +376,6 @@ public final class ByteStreamReader implements AutoCloseable, Iterable<byte[]> {
             }
             mode = Mode.INCREMENTAL;
             return true;
-        }
-    }
-
-    /**
-     * Atomically consumes the owned handle under its borrow lock. This mirrors
-     * the Rust {@code take_handle()} ownership transfer in the read requests:
-     * if a concurrent close already moved the handle to CLOSED the transfer
-     * fails and no request is sent; once CONSUMED, close/Cleaner suppress drops.
-     */
-    private long consumeNativeHandle() {
-        try {
-            return handle.withBorrow(id -> {
-                if (!handle.markConsumed()) {
-                    throw new IllegalStateException("Reader handle is no longer owned");
-                }
-                return id;
-            });
-        } catch (IllegalStateException e) {
-            throw new StreamException("Reader is closed", e);
         }
     }
 
