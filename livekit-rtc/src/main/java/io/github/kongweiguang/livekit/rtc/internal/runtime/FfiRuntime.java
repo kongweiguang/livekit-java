@@ -322,6 +322,46 @@ public final class FfiRuntime {
         }
     }
 
+    /**
+     * Creates a serial application executor backed by the shared application
+     * callback pool. Internal room state machines use this to serialize user
+     * callbacks per room while staying off the control dispatcher thread.
+     */
+    public SerialExecutor newSerialExecutor() {
+        return new SerialExecutor(applicationExecutor);
+    }
+
+    /** Drops every owned handle carried by an {@link FfiEvent}. */
+    public void dropOwnedHandles(FfiEvent event) {
+        OwnedHandleExtractor.dropEventHandles(event, transport);
+    }
+
+    /**
+     * Drops every owned handle carried by an event except one already adopted
+     * by the caller (for example the adopted room handle in a ConnectCallback).
+     */
+    public void dropOwnedHandlesExcept(FfiEvent event, long excludedHandleId) {
+        for (long handleId : OwnedHandleExtractor.extractEventHandles(event)) {
+            if (handleId == excludedHandleId) {
+                continue;
+            }
+            dropRawHandle(handleId);
+        }
+    }
+
+    /** Drops every owned handle carried by a {@code RoomEvent}. */
+    public void dropRoomEventHandles(RoomEvent roomEvent) {
+        OwnedHandleExtractor.dropRoomEventHandles(roomEvent, transport);
+    }
+
+    private void dropRawHandle(long handleId) {
+        try {
+            transport.dropHandle(handleId);
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to drop owned FFI handle {}", handleId, t);
+        }
+    }
+
     /** Wraps a native owned handle id in a tracked 4-state {@link FfiHandle}. */
     public FfiHandle adoptHandle(long handleId) {
         if (handleId == 0L) {

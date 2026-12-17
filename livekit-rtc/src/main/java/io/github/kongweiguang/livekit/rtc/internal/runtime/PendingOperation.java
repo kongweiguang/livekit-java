@@ -136,9 +136,17 @@ public final class PendingOperation<T> {
             }
             try {
                 T result = mapper.apply(event);
-                future.complete(result);
+                // Cancellation can race between the pre-check and completion.
+                // If complete() loses to cancel(), the callback payload has
+                // not been handed to the caller and its owned handles (for
+                // example a late ConnectCallback) still need cleanup.
+                if (!future.complete(result) && future.isCancelled()) {
+                    runLateCancelCleanup(event);
+                }
             } catch (Throwable mappingFailure) {
-                future.completeExceptionally(mappingFailure);
+                if (!future.completeExceptionally(mappingFailure) && future.isCancelled()) {
+                    runLateCancelCleanup(event);
+                }
             }
         });
         return true;

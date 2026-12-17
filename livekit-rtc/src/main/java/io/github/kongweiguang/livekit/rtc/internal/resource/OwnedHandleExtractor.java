@@ -118,7 +118,7 @@ public final class OwnedHandleExtractor {
     public static List<Long> extractEventHandles(FfiEvent event) {
         List<Long> handles = new ArrayList<>(4);
         switch (event.getMessageCase()) {
-            case ROOM_EVENT -> extractRoomEventHandles(event.getRoomEvent(), handles);
+            case ROOM_EVENT -> collectRoomEventHandles(event.getRoomEvent(), handles);
             case AUDIO_STREAM_EVENT -> {
                 AudioStreamEvent audio = event.getAudioStreamEvent();
                 if (audio.getMessageCase() == AudioStreamEvent.MessageCase.FRAME_RECEIVED) {
@@ -258,7 +258,36 @@ public final class OwnedHandleExtractor {
         }
     }
 
-    private static void extractRoomEventHandles(RoomEvent roomEvent, List<Long> handles) {
+    /**
+     * Extracts every non-zero owned handle id transferred by one {@code RoomEvent}
+     * (participant, publication, track, data buffer, stream reader, data track).
+     */
+    public static List<Long> extractRoomEventHandles(RoomEvent roomEvent) {
+        List<Long> handles = new ArrayList<>(2);
+        collectRoomEventHandles(roomEvent, handles);
+        return handles;
+    }
+
+    /**
+     * Drops every owned handle carried by a room event with per-handle error
+     * isolation. Used when no room/extension handler claims the event.
+     */
+    public static void dropRoomEventHandles(RoomEvent roomEvent, FfiTransport transport) {
+        List<Long> handles = extractRoomEventHandles(roomEvent);
+        for (long handleId : handles) {
+            try {
+                transport.dropHandle(handleId);
+            } catch (Throwable t) {
+                LOGGER.warn("Failed to drop owned FFI handle {} from room event {}", handleId,
+                        roomEvent.getMessageCase(), t);
+            }
+        }
+    }
+
+    private static void collectRoomEventHandles(RoomEvent roomEvent, List<Long> handles) {
+        if (roomEvent == null) {
+            return;
+        }
         switch (roomEvent.getMessageCase()) {
             case PARTICIPANT_CONNECTED -> addHandle(handles,
                     roomEvent.getParticipantConnected().getInfo().getHandle().getId());

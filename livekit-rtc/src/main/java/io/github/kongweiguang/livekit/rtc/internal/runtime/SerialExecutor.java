@@ -19,7 +19,7 @@ import org.slf4j.LoggerFactory;
  * parallel. The drain loop batches queued tasks into one pool task so
  * high-frequency media routing does not submit one task per frame.
  */
-final class SerialExecutor implements Executor {
+public final class SerialExecutor implements Executor {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(SerialExecutor.class);
 
