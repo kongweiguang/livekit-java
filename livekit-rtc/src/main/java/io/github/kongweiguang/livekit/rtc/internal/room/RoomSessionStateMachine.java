@@ -25,12 +25,15 @@ import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.resource.OwnedHandleExtractor;
 import io.github.kongweiguang.livekit.rtc.internal.resource.RoomResourceRegistry;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import io.github.kongweiguang.livekit.rtc.internal.runtime.RuntimeState;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.SerialExecutor;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -95,6 +98,8 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
     private volatile RoomDomain domain;
     private ConnectAttempt pendingConnect;
     private CompletableFuture<String> firstSidFuture = new CompletableFuture<>();
+    /** True once the current generation's first-SID outcome has been claimed. */
+    private boolean firstSidOutcomeClaimed;
 
     public RoomSessionStateMachine(FfiRuntime runtime, RoomEventNotifier notifier) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -130,6 +135,7 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
             // info or completed SID future for a new connect attempt.
             this.roomInfo = RoomInfoSnapshot.empty();
             this.firstSidFuture = new CompletableFuture<>();
+            this.firstSidOutcomeClaimed = false;
             attempt = new ConnectAttempt(attemptGeneration, callerFuture);
             pendingConnect = attempt;
         }
@@ -229,10 +235,29 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
         synchronized (stateLock) {
             current = session;
         }
-        if (current == null || current.cleanedUp
+        if (current == null || current.cleanedUp || current.generation != sessionGeneration
                 || generation != sessionGeneration || !isConnected()) {
             throw new IllegalStateException(owner + " belongs to an expired room session");
         }
+    }
+
+    /**
+     * Atomically captures the active session generation and its exact native
+     * room handle. Session-bound objects keep this handle so a stale object
+     * can never address a later session's handle after reconnect.
+     */
+    public SessionBinding captureCurrentSessionBinding() {
+        synchronized (stateLock) {
+            Session current = session;
+            if (current == null || current.cleanedUp) {
+                return null;
+            }
+            return new SessionBinding(current.generation, current.roomHandle);
+        }
+    }
+
+    /** Atomically captured session generation plus originating room handle. */
+    public record SessionBinding(long generation, FfiHandle roomHandle) {
     }
 
     public CompletableFuture<Void> disconnect() {
@@ -587,7 +612,10 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
             failFirstSidIfUnresolved(gen, new ConnectException("Room connection attempt was superseded"));
             return;
         }
-        if (callerFuture.isCancelled()) {
+        if (callerFuture.isDone()) {
+            // Covers both explicit cancellation and external completion such
+            // as orTimeout(...): the caller abandoned this connect attempt, so
+            // compensate the already-created native room and drop its handles.
             clearPendingAttempt(attempt);
             failFirstSidIfUnresolved(gen, new ConnectException("Room connection was cancelled"));
             abortRawConnectEvent(event);
@@ -664,7 +692,7 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
             // the caller's connect future.
             sendReadyForRoomEvent(roomHandleId);
 
-            if (callerFuture.isCancelled() || closed) {
+            if (callerFuture.isDone() || closed) {
                 throw new CancelledConnectException();
             }
 
@@ -722,9 +750,11 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
             CompletableFuture<Void> callerFuture) {
         runtime.runOnApplicationExecutor(() -> {
             boolean completed = callerFuture.complete(null);
-            if (!completed && callerFuture.isCancelled()) {
-                // Caller cancelled in the narrow window between readiness and
-                // completion: disconnect and tear down the fresh session.
+            if (!completed) {
+                // Any unsuccessful delivery (cancellation, orTimeout, or
+                // external completion) abandoned the connect in the window
+                // between readiness and completion: compensate with a
+                // DisconnectRequest and tear down the fresh session.
                 executeOnLane(() -> {
                     if (newSession.cleanedUp) {
                         return;
@@ -780,13 +810,48 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
                 .buildPartial());
     }
 
+    /**
+     * Submits a compensating DisconnectRequest with a Java-allocated async id
+     * so Rust never falls back to its own id sequence. The returned future is
+     * observed asynchronously by callers; failures are logged without
+     * throwing from teardown paths.
+     */
+    private CompletableFuture<Void> sendDisconnectRequestAsync(
+            long roomHandleId, DisconnectReason reason) {
+        try {
+            return runtime.sendAsyncRequest(
+                    asyncId -> FfiRequest.newBuilder()
+                            .setDisconnect(DisconnectRequest.newBuilder()
+                                    .setRoomHandle(roomHandleId)
+                                    .setReason(RoomProtoMapping.toProto(reason))
+                                    .setRequestAsyncId(asyncId)
+                                    .buildPartial())
+                            .buildPartial(),
+                    FfiEvent.MessageCase.DISCONNECT,
+                    response -> response.getDisconnect().getAsyncId(),
+                    event -> null,
+                    event -> runtime.dropOwnedHandles(event));
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(t);
+        }
+    }
+
     private void sendDisconnectFireAndForget(long roomHandleId, DisconnectReason reason) {
-        runtime.sendRequest(FfiRequest.newBuilder()
-                .setDisconnect(DisconnectRequest.newBuilder()
-                        .setRoomHandle(roomHandleId)
-                        .setReason(RoomProtoMapping.toProto(reason))
-                        .buildPartial())
-                .buildPartial());
+        sendDisconnectRequestAsync(roomHandleId, reason).whenComplete((ignored, error) -> {
+            if (error == null) {
+                return;
+            }
+            Throwable cause = unwrapCompletion(error);
+            RuntimeState state = runtime.state();
+            if (state == RuntimeState.CLOSING || state == RuntimeState.CLOSED
+                    || state == RuntimeState.FAILED) {
+                LOGGER.debug("Compensating disconnect for room {} ended during runtime shutdown: {}",
+                        roomHandleId, messageOf(cause));
+            } else {
+                LOGGER.warn("Compensating disconnect for room {} failed",
+                        roomHandleId, cause);
+            }
+        });
     }
 
     // ------------------------------------------------------------------
@@ -1064,10 +1129,32 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
 
     /**
      * Runtime shutdown hook body. Runs on the runtime lifecycle thread during
-     * graceful CLOSING, while synchronous requests are still admitted via the
-     * shutdown-hook gate. Sends a DisconnectRequest before livekit_ffi_dispose.
+     * graceful CLOSING. Teardown is serialized onto the room state lane with
+     * shutdown-hook request admission enabled so it never races domain maps
+     * mutated by queued state-lane tasks; the hook waits for that lane task
+     * before the runtime drains lanes and disposes native memory.
      */
     private void handleRuntimeShutdown(long gen) {
+        CompletableFuture<Void> teardown = new CompletableFuture<>();
+        executeOnLane(() -> runtime.runWithShutdownAdmission(() -> {
+            try {
+                handleRuntimeShutdownOnLane(gen);
+            } finally {
+                teardown.complete(null);
+            }
+        }));
+        try {
+            teardown.get(15, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException e) {
+            LOGGER.warn("Room shutdown teardown task failed", e.getCause());
+        } catch (TimeoutException e) {
+            LOGGER.warn("Timed out waiting for room shutdown teardown on state lane");
+        }
+    }
+
+    private void handleRuntimeShutdownOnLane(long gen) {
         Session current;
         CompletableFuture<Void> pendingDisconnect = null;
         synchronized (stateLock) {
@@ -1167,9 +1254,10 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
         }
         CompletableFuture<String> future;
         synchronized (stateLock) {
-            if (generation != gen) {
+            if (generation != gen || firstSidOutcomeClaimed) {
                 return;
             }
+            firstSidOutcomeClaimed = true;
             future = firstSidFuture;
         }
         completeOffLane(future, sid);
@@ -1178,9 +1266,10 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
     private void failFirstSidIfUnresolved(long gen, Throwable error) {
         CompletableFuture<String> future;
         synchronized (stateLock) {
-            if (generation != gen) {
+            if (generation != gen || firstSidOutcomeClaimed) {
                 return;
             }
+            firstSidOutcomeClaimed = true;
             future = firstSidFuture;
         }
         completeOffLaneExceptionally(future, error);

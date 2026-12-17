@@ -36,6 +36,50 @@ function Get-PomProperty {
     throw "Property '$Name' not found in root pom.xml"
 }
 
+function Get-Sha256Lower {
+    param([string]$Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Get-ZipEntrySha256 {
+    param(
+        [string]$ZipPath,
+        [string]$EntryName
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $entry = $zip.Entries | Where-Object { $_.FullName -eq $EntryName } | Select-Object -First 1
+        if ($null -eq $entry) {
+            throw "ZIP entry '$EntryName' not found in $ZipPath"
+        }
+        $stream = $entry.Open()
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+        } finally {
+            $sha.Dispose()
+            $stream.Dispose()
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+
+function Remove-ForeignClassifierJars {
+    param([string]$NativesTarget)
+    if (-not (Test-Path -LiteralPath $NativesTarget -PathType Container)) {
+        return
+    }
+    $foreign = @(Get-ChildItem -LiteralPath $NativesTarget -Filter 'livekit-rtc-natives-*.jar' -File |
+        Where-Object { $_.Name -match '-(linux-x86_64|linux-aarch64|macos-arm64|macos-x86_64)\.jar$' })
+    foreach ($jar in $foreign) {
+        Remove-Item -LiteralPath $jar.FullName -Force
+        Write-Host "Removed foreign classifier JAR from real target: $($jar.Name)"
+    }
+}
+
 function Get-NativeLibraryName {
     param([string]$TargetPlatform)
     if ($TargetPlatform.StartsWith('windows-')) {
@@ -173,6 +217,9 @@ try {
     New-Item -ItemType Directory -Force -Path $smokeClasses | Out-Null
     New-Item -ItemType Directory -Force -Path $consumerTmp | Out-Null
 
+    $realNativesTarget = Join-Path $root 'livekit-rtc-natives/target'
+    Remove-ForeignClassifierJars -NativesTarget $realNativesTarget
+
     Write-Host '=== 1. Stage verified native library ==='
     $downloadScript = Join-Path $root 'scripts\download-ffi.ps1'
     if (-not (Test-Path -LiteralPath $downloadScript -PathType Leaf)) {
@@ -183,6 +230,7 @@ try {
     if (-not (Test-Path -LiteralPath $stagedLibrary -PathType Leaf)) {
         throw "Native staging failed; expected $stagedLibrary"
     }
+    $stagedLibrarySha256 = Get-Sha256Lower -Path $stagedLibrary
 
     Write-Host '=== 2. Package full reactor with natives profile ==='
     $mvnw = Join-Path $root 'mvnw.cmd'
@@ -213,6 +261,11 @@ try {
     if ($entries -notcontains $expectedEntry) {
         throw "Natives JAR $nativesJar does not contain $expectedEntry"
     }
+    $packagedDllSha256 = Get-ZipEntrySha256 -ZipPath $nativesJar -EntryName $expectedEntry
+    if ($packagedDllSha256 -ne $stagedLibrarySha256) {
+        throw "Packaged native library SHA-256 mismatch: staged=$stagedLibrarySha256 packaged=$packagedDllSha256"
+    }
+    Write-Host "Verified packaged DLL SHA-256 matches verified cached library: $packagedDllSha256"
     Assert-NoNativeBinaries -JarPath $unclassifiedNativesJar -Description 'Unclassified natives'
     Assert-NoNativeBinaries -JarPath $sourcesNativesJar -Description 'Natives sources'
     Assert-NoNativeBinaries -JarPath $javadocNativesJar -Description 'Natives javadoc'
@@ -310,7 +363,17 @@ try {
     }
     Write-Host "Extracted native library: $($extracted[0].FullName)"
 
-    Write-Host '=== 6. Multi-profile native packaging verification ==='
+    Write-Host '=== 6. Multi-profile native packaging verification (isolated temp build) ==='
+    $multiRoot = Join-Path $tempRoot 'multi-build'
+    $multiNatives = Join-Path $multiRoot 'livekit-rtc-natives'
+    $multiStaging = Join-Path $multiNatives 'staging'
+    New-Item -ItemType Directory -Force -Path $multiStaging | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root 'pom.xml') -Destination (Join-Path $multiRoot 'pom.xml') -Force
+    Copy-Item -LiteralPath (Join-Path $root 'livekit-rtc-natives/pom.xml') -Destination (Join-Path $multiNatives 'pom.xml') -Force
+    Copy-Item -LiteralPath (Join-Path $root 'livekit-rtc-natives/src') -Destination (Join-Path $multiNatives 'src') -Recurse -Force
+    $windowsInMulti = Join-Path $multiStaging $Platform
+    New-Item -ItemType Directory -Force -Path $windowsInMulti | Out-Null
+    Copy-Item -LiteralPath $stagedLibrary -Destination (Join-Path $windowsInMulti $libraryName) -Force
     $otherPlatforms = @(
         @{ Classifier = 'linux-x86_64'; Library = 'liblivekit_ffi.so' },
         @{ Classifier = 'linux-aarch64'; Library = 'liblivekit_ffi.so' },
@@ -318,23 +381,24 @@ try {
         @{ Classifier = 'macos-x86_64'; Library = 'liblivekit_ffi.dylib' }
     )
     foreach ($target in $otherPlatforms) {
-        $dummyDir = Join-Path $stagingDir $target.Classifier
+        $dummyDir = Join-Path $multiStaging $target.Classifier
         New-Item -ItemType Directory -Force -Path $dummyDir | Out-Null
         $dummyPath = Join-Path $dummyDir $target.Library
         $dummyBytes = [System.Text.Encoding]::ASCII.GetBytes("dummy-native-$($target.Classifier)")
         [System.IO.File]::WriteAllBytes($dummyPath, $dummyBytes)
     }
     $allProfiles = 'natives-windows-x86_64,natives-linux-x86_64,natives-linux-aarch64,natives-macos-arm64,natives-macos-x86_64'
+    $multiPom = Join-Path $multiNatives 'pom.xml'
     Invoke-Checked -FilePath $mvnw -Arguments @(
+        '-f',
+        $multiPom,
         'package',
         '-DskipTests',
-        '-pl',
-        'livekit-rtc-natives',
         "-P$allProfiles"
-    ) -WorkingDirectory $root
+    ) -WorkingDirectory $multiRoot
     $allClassifiers = @('windows-x86_64', 'linux-x86_64', 'linux-aarch64', 'macos-arm64', 'macos-x86_64')
     foreach ($classifier in $allClassifiers) {
-        $classifierJar = Join-Path $root "livekit-rtc-natives/target/livekit-rtc-natives-$mvnVersion-$classifier.jar"
+        $classifierJar = Join-Path $multiNatives "target/livekit-rtc-natives-$mvnVersion-$classifier.jar"
         if (-not (Test-Path -LiteralPath $classifierJar -PathType Leaf)) {
             throw "Multi-profile build did not produce classifier JAR: $classifierJar"
         }
@@ -349,10 +413,17 @@ try {
             throw "Classifier JAR $classifierJar must contain exactly one native entry, found: $($nativeEntries -join ', ')"
         }
     }
-    Assert-NoNativeBinaries -JarPath $unclassifiedNativesJar -Description 'Multi-profile unclassified natives'
-    Assert-NoNativeBinaries -JarPath $sourcesNativesJar -Description 'Multi-profile natives sources'
-    Assert-NoNativeBinaries -JarPath $javadocNativesJar -Description 'Multi-profile natives javadoc'
-    Write-Host 'Verified all 5 classifiers produce independent classified JARs with zero binaries in default/sources/javadoc JARs'
+    Assert-NoNativeBinaries -JarPath (Join-Path $multiNatives "target/livekit-rtc-natives-$mvnVersion.jar") -Description 'Multi-profile unclassified natives'
+    Assert-NoNativeBinaries -JarPath (Join-Path $multiNatives "target/livekit-rtc-natives-$mvnVersion-sources.jar") -Description 'Multi-profile natives sources'
+    Assert-NoNativeBinaries -JarPath (Join-Path $multiNatives "target/livekit-rtc-natives-$mvnVersion-javadoc.jar") -Description 'Multi-profile natives javadoc'
+    Write-Host 'Verified all 5 classifiers produce independent classified JARs with zero binaries in default/sources/javadoc JARs (isolated temp build)'
+    Remove-ForeignClassifierJars -NativesTarget $realNativesTarget
+    $foreignLeftovers = @(Get-ChildItem -LiteralPath $realNativesTarget -Filter 'livekit-rtc-natives-*.jar' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '-(linux-x86_64|linux-aarch64|macos-arm64|macos-x86_64)\.jar$' })
+    if ($foreignLeftovers.Count -gt 0) {
+        throw "Real natives target still contains foreign classifier JARs: $($foreignLeftovers.Name -join ', ')"
+    }
+    Write-Host 'Confirmed real livekit-rtc-natives/target contains no dummy/foreign classifier JARs'
 
     $success = $true
     Write-Host 'PACKAGED_CONSUMER_VERIFICATION PASSED'
@@ -364,6 +435,8 @@ try {
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
+    $realNativesTargetCleanup = Join-Path $root 'livekit-rtc-natives/target'
+    Remove-ForeignClassifierJars -NativesTarget $realNativesTargetCleanup
     if (-not $success) {
         Write-Warning 'Packaged consumer verification did not complete successfully.'
     }

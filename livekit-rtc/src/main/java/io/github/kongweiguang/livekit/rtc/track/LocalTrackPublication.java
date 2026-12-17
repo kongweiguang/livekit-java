@@ -43,6 +43,7 @@ public final class LocalTrackPublication extends TrackPublication {
     }
 
     private final CompletableFuture<Void> firstSubscription = new CompletableFuture<>();
+    private final AtomicBoolean firstSubscriptionClaimed = new AtomicBoolean();
     private final AtomicBoolean publishEventEmitted = new AtomicBoolean();
     private final AtomicBoolean subscriptionEventEmitted = new AtomicBoolean();
 
@@ -81,17 +82,18 @@ public final class LocalTrackPublication extends TrackPublication {
     }
 
     private boolean completeFirstSubscriptionInternal() {
-        if (firstSubscription.isDone()) {
+        // Claim the terminal outcome synchronously on the room state lane
+        // before scheduling off-lane completion so a later disconnect or
+        // unsubscribe can never overtake an earlier subscribed event.
+        if (!firstSubscriptionClaimed.compareAndSet(false, true)) {
             return false;
         }
-        // Complete off the room state lane so user continuations attached to
-        // waitForSubscription() can never block room state progress.
         runtimeInternal().runOnApplicationExecutor(() -> firstSubscription.complete(null));
         return true;
     }
 
     private void failFirstSubscriptionInternal(Throwable error) {
-        if (firstSubscription.isDone()) {
+        if (!firstSubscriptionClaimed.compareAndSet(false, true)) {
             return;
         }
         runtimeInternal().runOnApplicationExecutor(

@@ -89,6 +89,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -351,6 +352,8 @@ class RoomLifecycleTest {
                 .isEqualTo(ROOM_HANDLE_A);
         DisconnectRequest disconnect = fake.requests.get(disconnectIndex).getDisconnect();
         assertThat(disconnect.getRoomHandle()).isEqualTo(ROOM_HANDLE_A);
+        assertThat(disconnect.hasRequestAsyncId()).isTrue();
+        assertThat(disconnect.getRequestAsyncId()).isPositive();
         assertThat(disconnect.getReason())
                 .isEqualTo(io.github.kongweiguang.livekit.rtc.internal.proto.DisconnectReason.CLIENT_INITIATED);
 
@@ -1230,6 +1233,190 @@ class RoomLifecycleTest {
                 .buildPartial());
         newDisconnect.get(5, TimeUnit.SECONDS);
         awaitCondition("session 2 disconnected", () -> !room.isConnected());
+    }
+
+    @Test
+    void shutdownFromRoomListenerDisconnectedCompletesAndDisposesOnce() throws Exception {
+        connectWithBasicInfo(ROOM_HANDLE_A, "sid-listener-shutdown");
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch returned = new CountDownLatch(1);
+        room.onDisconnected(reason -> {
+            entered.countDown();
+            runtime.shutdown();
+            returned.countDown();
+        });
+
+        fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
+                .setDisconnected(Disconnected.newBuilder()
+                        .setReason(io.github.kongweiguang.livekit.rtc.internal.proto
+                                .DisconnectReason.CLIENT_INITIATED)
+                        .buildPartial())
+                .buildPartial()));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(returned.await(5, TimeUnit.SECONDS)).isTrue();
+        awaitCondition("runtime closed after onDisconnected shutdown",
+                () -> runtime.state() == RuntimeState.CLOSED);
+        assertThat(fake.disposeCalls).isEqualTo(1);
+    }
+
+    @Test
+    void timedOutConnectLateSuccessSendsReadinessDisconnectWithJavaAsyncIdAndNoLeak()
+            throws Exception {
+        CompletableFuture<Void> future = room.connect("ws://localhost:7880", "tok")
+                .orTimeout(10, TimeUnit.MILLISECONDS);
+        long asyncId = lastConnectAsyncId();
+        assertThatThrownBy(() -> future.get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(TimeoutException.class);
+
+        fake.trackHandle(ROOM_HANDLE_A);
+        fake.trackHandle(LOCAL_PARTICIPANT_HANDLE);
+        RoomInfo info = roomInfo("sid-timeout", "timeout-room", "", 0, 0, 1, 1, 0L, false);
+        fake.emit(connectResultEvent(asyncId, ROOM_HANDLE_A, info, LOCAL_PARTICIPANT_HANDLE,
+                List.of()));
+
+        awaitCondition("readiness request sent after timed-out connect",
+                () -> indexOfRequest(FfiRequest.MessageCase.READY_FOR_ROOM_EVENT) >= 0);
+        awaitCondition("compensating disconnect sent after timed-out connect",
+                () -> indexOfRequest(FfiRequest.MessageCase.DISCONNECT) >= 0);
+        awaitCondition("all timed-out connect handles dropped", () -> fake.liveHandles.isEmpty());
+        DisconnectRequest disconnect = lastRequestOfCase(FfiRequest.MessageCase.DISCONNECT)
+                .getDisconnect();
+        assertThat(disconnect.getRoomHandle()).isEqualTo(ROOM_HANDLE_A);
+        assertThat(disconnect.getReason())
+                .isEqualTo(io.github.kongweiguang.livekit.rtc.internal.proto.DisconnectReason
+                        .CLIENT_INITIATED);
+        assertThat(disconnect.hasRequestAsyncId()).isTrue();
+        assertThat(disconnect.getRequestAsyncId()).isPositive().isNotEqualTo(asyncId);
+        assertThat(room.isConnected()).isFalse();
+        assertThat(room.connectionState()).isEqualTo(ConnectionState.DISCONNECTED);
+        assertThat(room.sid()).isCompletedExceptionally();
+    }
+
+    @Test
+    void runtimeShutdownTearsDownRoomOnStateLaneBeforeDispose() throws Exception {
+        connectWithBasicInfo(ROOM_HANDLE_A, "sid-ordered-shutdown");
+        CountDownLatch laneEntered = new CountDownLatch(1);
+        CountDownLatch releaseLane = new CountDownLatch(1);
+        List<String> order = new CopyOnWriteArrayList<>();
+        room.stateMachine().executeOnLane(() -> {
+            laneEntered.countDown();
+            try {
+                if (!releaseLane.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("lane release timed out");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+            order.add("state-lane-task");
+        });
+        assertThat(laneEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+        Thread shutdown = new Thread(runtime::shutdown, "test-runtime-shutdown");
+        shutdown.start();
+        awaitCondition("runtime entering CLOSING",
+                () -> runtime.state() == RuntimeState.CLOSING);
+        Thread.sleep(150);
+        // Teardown must wait behind the queued state-lane task instead of
+        // mutating domain maps / handles from the lifecycle thread.
+        assertThat(fake.disposeCalls).isZero();
+        assertThat(fake.liveHandles).contains(ROOM_HANDLE_A);
+        assertThat(indexOfRequest(FfiRequest.MessageCase.DISCONNECT)).isEqualTo(-1);
+
+        releaseLane.countDown();
+        shutdown.join(5000);
+        assertThat(shutdown.isAlive()).isFalse();
+        awaitCondition("ordered shutdown complete",
+                () -> runtime.state() == RuntimeState.CLOSED);
+        assertThat(order).containsExactly("state-lane-task");
+        assertThat(fake.disposeCalls).isEqualTo(1);
+        assertThat(fake.liveHandles).isEmpty();
+        DisconnectRequest disconnect = lastRequestOfCase(FfiRequest.MessageCase.DISCONNECT)
+                .getDisconnect();
+        assertThat(disconnect.getRoomHandle()).isEqualTo(ROOM_HANDLE_A);
+        assertThat(disconnect.hasRequestAsyncId()).isTrue();
+        assertThat(disconnect.getRequestAsyncId()).isPositive();
+    }
+
+    @Test
+    void firstSidOutcomeIsClaimedBeforeLaterDisconnectCanOvertakeOffLaneDelivery()
+            throws Exception {
+        connectWithBasicInfoWithoutSid(ROOM_HANDLE_A);
+        CompletableFuture<String> sidFuture = room.sid();
+        fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
+                .setRoomSidChanged(RoomSidChanged.newBuilder()
+                        .setSid("sid-claimed-first")
+                        .buildPartial())
+                .buildPartial()));
+        fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
+                .setDisconnected(Disconnected.newBuilder()
+                        .setReason(io.github.kongweiguang.livekit.rtc.internal.proto
+                                .DisconnectReason.CLIENT_INITIATED)
+                        .buildPartial())
+                .buildPartial()));
+        assertThat(sidFuture.get(5, TimeUnit.SECONDS)).isEqualTo("sid-claimed-first");
+        awaitCondition("room handle dropped after claim test", () -> fake.liveHandles.isEmpty());
+    }
+
+    @Test
+    void staleSessionKeyProviderAndLocalParticipantCannotTouchReconnectedSession()
+            throws Exception {
+        connectWithBasicInfo(ROOM_HANDLE_A, "sid-stale-a");
+        LocalParticipant staleLocal = room.localParticipant();
+        E2EEManager oldManager = new E2EEManager(room, E2EEOptions.defaults());
+        KeyProvider staleKeys = oldManager.keyProvider();
+
+        fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
+                .setDisconnected(Disconnected.newBuilder()
+                        .setReason(io.github.kongweiguang.livekit.rtc.internal.proto
+                                .DisconnectReason.CLIENT_INITIATED)
+                        .buildPartial())
+                .buildPartial()));
+        awaitCondition("session A cleanup",
+                () -> !room.isConnected() && !fake.liveHandles.contains(ROOM_HANDLE_A));
+
+        connectWithBasicInfo(ROOM_HANDLE_B, "sid-reconnected-b");
+        LocalParticipant freshLocal = room.localParticipant();
+        assertThat(freshLocal).isNotSameAs(staleLocal);
+        int requestsBefore = fake.requests.size();
+        CountDownLatch start = new CountDownLatch(1);
+        CompletableFuture<Void> staleKeyAttempt = CompletableFuture.runAsync(() -> {
+            try {
+                if (!start.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("barrier timed out");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            assertThatThrownBy(() -> staleKeys.setSharedKey(new byte[] {1, 2, 3}, 0))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(oldManager::frameCryptors)
+                    .isInstanceOf(IllegalStateException.class);
+        });
+        CompletableFuture<Void> staleLocalAttempt = CompletableFuture.runAsync(() -> {
+            try {
+                if (!start.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("barrier timed out");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            assertThatThrownBy(() -> {
+                CompletableFuture<Void> result = staleLocal.setName("stale-session-a");
+                result.get(5, TimeUnit.SECONDS);
+            }).isInstanceOfAny(IllegalStateException.class, ExecutionException.class);
+        });
+        start.countDown();
+        CompletableFuture.allOf(staleKeyAttempt, staleLocalAttempt).get(10, TimeUnit.SECONDS);
+        CountDownLatch barrier = new CountDownLatch(1);
+        room.stateMachine().executeOnLane(barrier::countDown);
+        assertThat(barrier.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(fake.requests).hasSize(requestsBefore);
+        assertThat(room.connectionState()).isEqualTo(ConnectionState.CONNECTED);
+        assertThat(room.localParticipant()).isSameAs(freshLocal);
     }
 
     // ------------------------------------------------------------------

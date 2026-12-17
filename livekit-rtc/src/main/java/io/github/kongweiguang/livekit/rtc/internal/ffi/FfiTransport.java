@@ -39,6 +39,19 @@ public interface FfiTransport {
     byte[] request(byte[] requestBytes);
 
     /**
+     * Sends a request while allowing the caller to perform its final
+     * ownership transition immediately before the native ABI call. All
+     * transport-side Java allocation, buffer copying and JNA argument setup
+     * must complete before {@code beforeNativeCall} runs, so a failure there
+     * leaves caller-owned handles untouched.
+     */
+    default byte[] request(byte[] requestBytes, Runnable beforeNativeCall) {
+        java.util.Objects.requireNonNull(beforeNativeCall, "beforeNativeCall");
+        beforeNativeCall.run();
+        return request(requestBytes);
+    }
+
+    /**
      * Allocates a native buffer holding a copy of {@code bytes} and keeps it
      * alive until {@link NativeBuffer#close()}. Even an empty payload allocates
      * a non-null, one-byte native block because Rust may construct a slice from

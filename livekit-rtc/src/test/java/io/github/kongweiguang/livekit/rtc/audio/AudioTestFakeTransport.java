@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -35,6 +36,7 @@ final class AudioTestFakeTransport implements FfiTransport {
     private final Map<Long, FakeNativeBuffer> buffers = new ConcurrentHashMap<>();
     private final List<FakeNativeBuffer> allocatedBuffers = new CopyOnWriteArrayList<>();
     private final AtomicLong nextAddress = new AtomicLong(0x100000L);
+    final AtomicInteger disposeCalls = new AtomicInteger();
     private volatile boolean disposed;
 
     void trackHandle(long handleId) {
@@ -177,6 +179,7 @@ final class AudioTestFakeTransport implements FfiTransport {
 
     @Override
     public void dispose() {
+        disposeCalls.incrementAndGet();
         disposed = true;
     }
 

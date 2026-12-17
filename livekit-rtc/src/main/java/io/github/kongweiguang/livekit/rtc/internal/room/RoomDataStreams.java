@@ -184,12 +184,16 @@ public final class RoomDataStreams {
     // ------------------------------------------------------------------
 
     public CompletableFuture<TextStreamInfo> sendText(
-            String text, String topic, SendTextOptions options) {
+            LocalParticipant origin, String text, String topic, SendTextOptions options) {
         Objects.requireNonNull(text, "text");
         String effectiveTopic = topic == null ? "" : topic;
         SendTextOptions effective = options == null ? SendTextOptions.defaults() : options;
-        LocalParticipant local = localSupplier.get();
-        if (local == null || !state.isConnected()) {
+        LocalParticipant local = validateCaller(origin);
+        if (local == null) {
+            return CompletableFuture.failedFuture(new LiveKitException(
+                    "Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -211,7 +215,8 @@ public final class RoomDataStreams {
                                 .buildPartial(),
                         FfiEvent.MessageCase.SEND_TEXT,
                         response -> response.getSendText().getAsyncId(),
-                        (event, error) -> completeSendText(caller, generation, event, error));
+                        (event, error) -> completeSendText(
+                                caller, generation, local, event, error));
                 return null;
             });
         } catch (Throwable t) {
@@ -224,6 +229,7 @@ public final class RoomDataStreams {
     private void completeSendText(
             CompletableFuture<TextStreamInfo> caller,
             long generation,
+            LocalParticipant local,
             FfiEvent event,
             Throwable error) {
         if (caller.isCancelled()) {
@@ -235,7 +241,7 @@ public final class RoomDataStreams {
                     "Failed to send text stream: " + messageOf(cause), cause));
             return;
         }
-        if (!isActive(generation)) {
+        if (!isActive(generation, local)) {
             state.completeOffLaneExceptionally(caller,
                     new StreamException("Room session closed while sending text stream"));
             return;
@@ -255,12 +261,16 @@ public final class RoomDataStreams {
     }
 
     public CompletableFuture<ByteStreamInfo> sendFile(
-            Path filePath, String topic, SendFileOptions options) {
+            LocalParticipant origin, Path filePath, String topic, SendFileOptions options) {
         Objects.requireNonNull(filePath, "filePath");
         String effectiveTopic = topic == null ? "" : topic;
         SendFileOptions effective = options == null ? SendFileOptions.defaults() : options;
-        LocalParticipant local = localSupplier.get();
-        if (local == null || !state.isConnected()) {
+        LocalParticipant local = validateCaller(origin);
+        if (local == null) {
+            return CompletableFuture.failedFuture(new LiveKitException(
+                    "Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         String fileName = effective.name() != null && !effective.name().isEmpty()
@@ -292,7 +302,8 @@ public final class RoomDataStreams {
                                 .buildPartial(),
                         FfiEvent.MessageCase.SEND_FILE,
                         response -> response.getSendFile().getAsyncId(),
-                        (event, error) -> completeSendFile(caller, generation, event, error));
+                        (event, error) -> completeSendFile(
+                                caller, generation, local, event, error));
                 return null;
             });
         } catch (Throwable t) {
@@ -305,6 +316,7 @@ public final class RoomDataStreams {
     private void completeSendFile(
             CompletableFuture<ByteStreamInfo> caller,
             long generation,
+            LocalParticipant local,
             FfiEvent event,
             Throwable error) {
         if (caller.isCancelled()) {
@@ -316,7 +328,7 @@ public final class RoomDataStreams {
                     "Failed to send file stream: " + messageOf(cause), cause));
             return;
         }
-        if (!isActive(generation)) {
+        if (!isActive(generation, local)) {
             state.completeOffLaneExceptionally(caller,
                     new StreamException("Room session closed while sending file stream"));
             return;
@@ -340,12 +352,16 @@ public final class RoomDataStreams {
     // ------------------------------------------------------------------
 
     public CompletableFuture<TextStreamWriter> streamText(
-            String topic, StreamTextOptions options) {
+            LocalParticipant origin, String topic, StreamTextOptions options) {
         String effectiveTopic = topic == null ? "" : topic;
         StreamTextOptions effective =
                 options == null ? StreamTextOptions.defaults() : options;
-        LocalParticipant local = localSupplier.get();
-        if (local == null || !state.isConnected()) {
+        LocalParticipant local = validateCaller(origin);
+        if (local == null) {
+            return CompletableFuture.failedFuture(new LiveKitException(
+                    "Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -369,7 +385,7 @@ public final class RoomDataStreams {
                         FfiEvent.MessageCase.TEXT_STREAM_OPEN,
                         response -> response.getTextStreamOpen().getAsyncId(),
                         (event, error) -> completeStreamText(
-                                caller, generation, effective, event, error));
+                                caller, generation, local, effective, event, error));
                 return null;
             });
         } catch (Throwable t) {
@@ -382,6 +398,7 @@ public final class RoomDataStreams {
     private void completeStreamText(
             CompletableFuture<TextStreamWriter> caller,
             long generation,
+            LocalParticipant local,
             StreamTextOptions options,
             FfiEvent event,
             Throwable error) {
@@ -397,7 +414,7 @@ public final class RoomDataStreams {
                     "Failed to open text stream: " + messageOf(cause), cause));
             return;
         }
-        if (!isActive(generation)) {
+        if (!isActive(generation, local)) {
             state.runtime().dropOwnedHandles(event);
             state.completeOffLaneExceptionally(caller,
                     new StreamException("Room session closed while opening text stream"));
@@ -453,13 +470,17 @@ public final class RoomDataStreams {
     }
 
     public CompletableFuture<ByteStreamWriter> streamBytes(
-            String name, String topic, StreamBytesOptions options) {
+            LocalParticipant origin, String name, String topic, StreamBytesOptions options) {
         Objects.requireNonNull(name, "name");
         String effectiveTopic = topic == null ? "" : topic;
         StreamBytesOptions effective =
                 options == null ? StreamBytesOptions.defaults() : options;
-        LocalParticipant local = localSupplier.get();
-        if (local == null || !state.isConnected()) {
+        LocalParticipant local = validateCaller(origin);
+        if (local == null) {
+            return CompletableFuture.failedFuture(new LiveKitException(
+                    "Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -483,7 +504,7 @@ public final class RoomDataStreams {
                         FfiEvent.MessageCase.BYTE_STREAM_OPEN,
                         response -> response.getByteStreamOpen().getAsyncId(),
                         (event, error) -> completeStreamBytes(
-                                caller, generation, event, error));
+                                caller, generation, local, event, error));
                 return null;
             });
         } catch (Throwable t) {
@@ -496,6 +517,7 @@ public final class RoomDataStreams {
     private void completeStreamBytes(
             CompletableFuture<ByteStreamWriter> caller,
             long generation,
+            LocalParticipant local,
             FfiEvent event,
             Throwable error) {
         if (caller.isCancelled()) {
@@ -510,7 +532,7 @@ public final class RoomDataStreams {
                     "Failed to open byte stream: " + messageOf(cause), cause));
             return;
         }
-        if (!isActive(generation)) {
+        if (!isActive(generation, local)) {
             state.runtime().dropOwnedHandles(event);
             state.completeOffLaneExceptionally(caller,
                     new StreamException("Room session closed while opening byte stream"));
@@ -564,10 +586,15 @@ public final class RoomDataStreams {
     // Transcription and SIP DTMF publishing
     // ------------------------------------------------------------------
 
-    public CompletableFuture<Void> publishTranscription(Transcription transcription) {
+    public CompletableFuture<Void> publishTranscription(
+            LocalParticipant origin, Transcription transcription) {
         Objects.requireNonNull(transcription, "transcription");
-        LocalParticipant local = localSupplier.get();
-        if (local == null || !state.isConnected()) {
+        LocalParticipant local = validateCaller(origin);
+        if (local == null) {
+            return CompletableFuture.failedFuture(new LiveKitException(
+                    "Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -591,7 +618,7 @@ public final class RoomDataStreams {
                         FfiEvent.MessageCase.PUBLISH_TRANSCRIPTION,
                         response -> response.getPublishTranscription().getAsyncId(),
                         (event, error) -> completeVoidRequest(
-                                caller, generation, "publish transcription", event, error,
+                                caller, generation, local, "publish transcription", event, error,
                                 e -> {
                                     PublishTranscriptionCallback callback =
                                             e.getPublishTranscription();
@@ -607,14 +634,18 @@ public final class RoomDataStreams {
         return caller;
     }
 
-    public CompletableFuture<Void> publishDtmf(int code, String digit) {
+    public CompletableFuture<Void> publishDtmf(LocalParticipant origin, int code, String digit) {
         Objects.requireNonNull(digit, "digit");
         if (code < 0) {
             return CompletableFuture.failedFuture(
                     new IllegalArgumentException("DTMF code must be non-negative"));
         }
-        LocalParticipant local = localSupplier.get();
-        if (local == null || !state.isConnected()) {
+        LocalParticipant local = validateCaller(origin);
+        if (local == null) {
+            return CompletableFuture.failedFuture(new LiveKitException(
+                    "Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -634,7 +665,7 @@ public final class RoomDataStreams {
                         FfiEvent.MessageCase.PUBLISH_SIP_DTMF,
                         response -> response.getPublishSipDtmf().getAsyncId(),
                         (event, error) -> completeVoidRequest(
-                                caller, generation, "publish DTMF", event, error,
+                                caller, generation, local, "publish DTMF", event, error,
                                 e -> {
                                     PublishSipDtmfCallback callback = e.getPublishSipDtmf();
                                     return callback.hasError() && !callback.getError().isEmpty()
@@ -652,6 +683,7 @@ public final class RoomDataStreams {
     private void completeVoidRequest(
             CompletableFuture<Void> caller,
             long generation,
+            LocalParticipant local,
             String action,
             FfiEvent event,
             Throwable error,
@@ -665,7 +697,7 @@ public final class RoomDataStreams {
                     new LiveKitException("Failed to " + action + ": " + messageOf(cause), cause));
             return;
         }
-        if (!isActive(generation)) {
+        if (!isActive(generation, local)) {
             state.completeOffLaneExceptionally(caller,
                     new LiveKitException("Room session closed while attempting to " + action));
             return;
@@ -688,8 +720,17 @@ public final class RoomDataStreams {
     // Helpers
     // ------------------------------------------------------------------
 
-    private boolean isActive(long generation) {
-        return state.generation() == generation && state.isConnected() && localSupplier.get() != null;
+    private LocalParticipant validateCaller(LocalParticipant caller) {
+        if (caller == null || localSupplier.get() != caller) {
+            return null;
+        }
+        return caller;
+    }
+
+    private boolean isActive(long generation, LocalParticipant local) {
+        return state.generation() == generation
+                && state.isConnected()
+                && localSupplier.get() == local;
     }
 
     private static String guessMimeType(Path filePath) {

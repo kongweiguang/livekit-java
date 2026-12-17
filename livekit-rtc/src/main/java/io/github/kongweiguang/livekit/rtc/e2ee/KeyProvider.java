@@ -15,6 +15,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.RatchetKeyRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.RatchetSharedKeyRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.SetKeyRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.SetSharedKeyRequest;
+import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import java.util.Objects;
@@ -33,12 +34,18 @@ public final class KeyProvider {
     private final Room room;
     private final KeyProviderOptions options;
     private final long sessionGeneration;
+    private final FfiHandle roomHandle;
 
     /** Internal SDK constructor: obtain instances from {@link E2EEManager#keyProvider()}. */
-    KeyProvider(Room room, KeyProviderOptions options, long sessionGeneration) {
+    KeyProvider(
+            Room room,
+            KeyProviderOptions options,
+            long sessionGeneration,
+            FfiHandle roomHandle) {
         this.room = Objects.requireNonNull(room, "room");
         this.options = Objects.requireNonNull(options, "options");
         this.sessionGeneration = sessionGeneration;
+        this.roomHandle = roomHandle;
     }
 
     private void requireActiveSession() {
@@ -152,16 +159,17 @@ public final class KeyProvider {
 
     private E2eeResponse send(E2eeRequest request) {
         requireActiveSession();
-        long roomHandle = RoomInternals.stateAccess(room).roomHandleId();
-        if (roomHandle == 0L) {
+        FfiHandle handle = this.roomHandle;
+        if (handle == null) {
             throw new LiveKitException("Room is not connected");
         }
         FfiRuntime runtime = RoomInternals.runtime(room);
-        FfiResponse response = runtime.sendRequest(FfiRequest.newBuilder()
-                .setE2Ee(E2eeRequest.newBuilder(request)
-                        .setRoomHandle(roomHandle)
-                        .buildPartial())
-                .buildPartial());
+        FfiResponse response = handle.withBorrow(roomHandleId -> runtime.sendRequest(
+                FfiRequest.newBuilder()
+                        .setE2Ee(E2eeRequest.newBuilder(request)
+                                .setRoomHandle(roomHandleId)
+                                .buildPartial())
+                        .buildPartial()));
         if (response == null || !response.hasE2Ee()) {
             throw new LiveKitException("E2eeResponse was missing from FFI response");
         }

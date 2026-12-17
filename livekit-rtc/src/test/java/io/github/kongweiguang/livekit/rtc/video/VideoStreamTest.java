@@ -39,6 +39,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.VideoStreamFromParticip
 import io.github.kongweiguang.livekit.rtc.internal.proto.VideoStreamInfo;
 import io.github.kongweiguang.livekit.rtc.internal.proto.VideoStreamType;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import io.github.kongweiguang.livekit.rtc.internal.runtime.RuntimeState;
 import io.github.kongweiguang.livekit.rtc.participant.ParticipantSnapshot;
 import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
 import io.github.kongweiguang.livekit.rtc.track.LocalVideoTrack;
@@ -623,6 +624,42 @@ class VideoStreamTest {
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    @Test
+    void shutdownFromOnFrameCallbackCompletesWithoutSelfDeadlockAndDisposesOnce()
+            throws Exception {
+        long trackHandle = 6150L;
+        long streamHandle = 7150L;
+        long frameHandle = 8150L;
+        long address = 0x230100L;
+        fake.trackHandle(trackHandle);
+        fake.trackHandle(streamHandle);
+        fake.trackHandle(frameHandle);
+        fake.preloadMemory(address, new byte[] {1, 2, 3, 4});
+        LocalVideoTrack track = standaloneTrack(trackHandle);
+        fake.requestHandler = request -> request.getMessageCase()
+                == FfiRequest.MessageCase.NEW_VIDEO_STREAM
+                        ? newStreamResponse(streamHandle)
+                        : FfiResponse.getDefaultInstance();
+
+        VideoStream stream = VideoStream.fromTrack(track);
+        cleanup.add(stream);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch shutdownReturned = new CountDownLatch(1);
+        stream.onFrame(event -> {
+            entered.countDown();
+            runtime.shutdown();
+            shutdownReturned.countDown();
+        });
+
+        fake.emit(frameEvent(streamHandle, frameHandle, address, 1, 1, 10L,
+                VideoRotation.ROTATION_0));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(shutdownReturned.await(5, TimeUnit.SECONDS)).isTrue();
+        awaitCondition("runtime closed after onFrame shutdown",
+                () -> runtime.state() == RuntimeState.CLOSED);
+        assertThat(fake.disposeCalls.get()).isEqualTo(1);
+    }
 
     private LocalVideoTrack standaloneTrack(long trackHandle) {
         return new LocalVideoTrack(

@@ -384,7 +384,9 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
             return;
         }
         queue.complete();
-        closeQuietly(processorContextRegistration);
+        AutoCloseable contextToken = processorContextRegistration;
+        processorContextRegistration = null;
+        closeQuietly(contextToken);
         closeQuietly(registration);
         if (track != null) {
             AudioInternals.unregisterTrackStream(track, this);
@@ -402,7 +404,7 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
      */
     private void bindProcessorToTrack(Track attachedTrack) {
         try {
-            this.processorContextRegistration = DomainInternals.addTrackRoomContextListener(
+            AutoCloseable registration = DomainInternals.addTrackRoomContextListener(
                     attachedTrack,
                     new Track.RoomContextListener() {
                         @Override
@@ -489,8 +491,22 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
                             }
                         }
                     });
+            installProcessorContextToken(registration);
         } catch (RuntimeException e) {
             LOGGER.warn("Failed to bind FrameProcessor to track context", e);
+        }
+    }
+
+    /**
+     * Installs the processor-context registration token and immediately
+     * rechecks the closed flag so a concurrent {@link #close()} can never leave
+     * an active listener registration behind.
+     */
+    void installProcessorContextToken(AutoCloseable registration) {
+        this.processorContextRegistration = registration;
+        if (closed.get()) {
+            this.processorContextRegistration = null;
+            closeQuietly(registration);
         }
     }
 

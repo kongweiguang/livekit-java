@@ -11,7 +11,9 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.E2eeRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.E2eeResponse;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiResponse;
+import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
+import io.github.kongweiguang.livekit.rtc.internal.room.RoomSessionStateMachine;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import java.util.ArrayList;
 import java.util.List;
@@ -32,15 +34,23 @@ public final class E2EEManager {
     private final E2EEOptions options;
     private final KeyProvider keyProvider;
     private final long sessionGeneration;
+    private final FfiHandle roomHandle;
     private volatile boolean enabled;
 
     public E2EEManager(Room room, E2EEOptions options) {
         this.room = Objects.requireNonNull(room, "room");
         this.options = options;
-        this.sessionGeneration = RoomInternals.stateAccess(room).generation();
+        // Capture generation and the exact session room handle atomically so
+        // a stale manager can never address a later session's room handle.
+        RoomSessionStateMachine.SessionBinding binding =
+                RoomInternals.stateMachine(room).captureCurrentSessionBinding();
+        this.sessionGeneration = binding != null
+                ? binding.generation()
+                : RoomInternals.stateAccess(room).generation();
+        this.roomHandle = binding != null ? binding.roomHandle() : null;
         this.enabled = options != null;
         this.keyProvider = options != null
-                ? new KeyProvider(room, options.keyProviderOptions(), sessionGeneration)
+                ? new KeyProvider(room, options.keyProviderOptions(), sessionGeneration, roomHandle)
                 : null;
     }
 
@@ -96,23 +106,25 @@ public final class E2EEManager {
                     cryptor.getTrackSid(),
                     cryptor.getKeyIndex(),
                     cryptor.getEnabled(),
-                    sessionGeneration));
+                    sessionGeneration,
+                    roomHandle));
         }
         return List.copyOf(result);
     }
 
     private E2eeResponse send(E2eeRequest request) {
         requireActiveSession();
-        long roomHandle = RoomInternals.stateAccess(room).roomHandleId();
-        if (roomHandle == 0L) {
+        FfiHandle handle = this.roomHandle;
+        if (handle == null) {
             throw new LiveKitException("Room is not connected");
         }
         FfiRuntime runtime = RoomInternals.runtime(room);
-        FfiResponse response = runtime.sendRequest(FfiRequest.newBuilder()
-                .setE2Ee(E2eeRequest.newBuilder(request)
-                        .setRoomHandle(roomHandle)
-                        .buildPartial())
-                .buildPartial());
+        FfiResponse response = handle.withBorrow(roomHandleId -> runtime.sendRequest(
+                FfiRequest.newBuilder()
+                        .setE2Ee(E2eeRequest.newBuilder(request)
+                                .setRoomHandle(roomHandleId)
+                                .buildPartial())
+                        .buildPartial()));
         if (response == null || !response.hasE2Ee()) {
             throw new LiveKitException("E2eeResponse was missing from FFI response");
         }

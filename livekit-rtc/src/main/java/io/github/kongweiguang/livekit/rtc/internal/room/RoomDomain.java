@@ -757,9 +757,13 @@ public final class RoomDomain implements RoomEventSink {
                     .DataTrackUnpublished event) {
         String sid = event.getSid();
         RemoteDataTrack track = dataTracks.remove(sid);
-        if (track != null) {
-            closeQuietly(track::close);
+        if (track == null) {
+            // Participant-disconnect cleanup may already have removed and
+            // notified this data track; never emit a duplicate event.
+            LOGGER.debug("data_track_unpublished for untracked sid {}", sid);
+            return true;
         }
+        closeQuietly(track::close);
         notifier.dataTrackUnpublished(sid);
         return true;
     }
@@ -1040,9 +1044,13 @@ public final class RoomDomain implements RoomEventSink {
     // ------------------------------------------------------------------
 
     public CompletableFuture<LocalTrackPublication> publishTrack(
-            LocalTrack track, TrackPublishOptions options) {
-        LocalParticipant local = localParticipant;
-        if (local == null || !state.isConnected()) {
+            LocalParticipant origin, LocalTrack track, TrackPublishOptions options) {
+        LocalParticipant local = origin;
+        if (local == null || localParticipant != local) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -1202,15 +1210,33 @@ public final class RoomDomain implements RoomEventSink {
             return;
         }
         try {
-            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
-                state.runtime().sendRequest(FfiRequest.newBuilder()
-                        .setUnpublishTrack(UnpublishTrackRequest.newBuilder()
-                                .setLocalParticipantHandle(localHandle)
-                                .setTrackSid(sid)
-                                .setStopOnUnpublish(true)
-                                .buildPartial())
-                        .buildPartial());
-                return null;
+            CompletableFuture<Void> compensating = DomainInternals.withLocalParticipantHandle(
+                    local, localHandle -> state.runtime().sendAsyncRequest(
+                            asyncId -> FfiRequest.newBuilder()
+                                    .setUnpublishTrack(UnpublishTrackRequest.newBuilder()
+                                            .setLocalParticipantHandle(localHandle)
+                                            .setTrackSid(sid)
+                                            .setStopOnUnpublish(true)
+                                            .setRequestAsyncId(asyncId)
+                                            .buildPartial())
+                                    .buildPartial(),
+                            FfiEvent.MessageCase.UNPUBLISH_TRACK,
+                            response -> response.getUnpublishTrack().getAsyncId(),
+                            event -> {
+                                UnpublishTrackCallback callback = event.getUnpublishTrack();
+                                if (callback.hasError() && !callback.getError().isEmpty()) {
+                                    throw new LiveKitException(
+                                            "Compensating unpublish failed: "
+                                                    + callback.getError());
+                                }
+                                return null;
+                            },
+                            event -> state.runtime().dropOwnedHandles(event)));
+            compensating.whenComplete((ignored, error) -> {
+                if (error != null) {
+                    LOGGER.warn("Failed to compensate abandoned track publication {}",
+                            sid, unwrap(error));
+                }
             });
         } catch (Throwable t) {
             LOGGER.warn("Failed to compensate abandoned track publication {}", sid, t);
@@ -1233,9 +1259,13 @@ public final class RoomDomain implements RoomEventSink {
         }
     }
 
-    public CompletableFuture<Void> unpublishTrack(String trackSid) {
-        LocalParticipant local = localParticipant;
-        if (local == null || !state.isConnected()) {
+    public CompletableFuture<Void> unpublishTrack(LocalParticipant origin, String trackSid) {
+        LocalParticipant local = origin;
+        if (local == null || localParticipant != local) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -1309,10 +1339,15 @@ public final class RoomDomain implements RoomEventSink {
         }
     }
 
-    public CompletableFuture<LocalDataTrack> publishDataTrack(String name) {
+    public CompletableFuture<LocalDataTrack> publishDataTrack(
+            LocalParticipant origin, String name) {
         Objects.requireNonNull(name, "name");
-        LocalParticipant local = localParticipant;
-        if (local == null || !state.isConnected()) {
+        LocalParticipant local = origin;
+        if (local == null || localParticipant != local) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -1460,12 +1495,17 @@ public final class RoomDomain implements RoomEventSink {
         closeQuietly(track::close);
     }
 
-    public CompletableFuture<Void> publishData(byte[] payload, DataPublishOptions options) {
+    public CompletableFuture<Void> publishData(
+            LocalParticipant origin, byte[] payload, DataPublishOptions options) {
         Objects.requireNonNull(payload, "payload");
         DataPublishOptions effective =
                 options == null ? DataPublishOptions.defaults() : options;
-        LocalParticipant local = localParticipant;
-        if (local == null || !state.isConnected()) {
+        LocalParticipant local = origin;
+        if (local == null || localParticipant != local) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -1507,7 +1547,7 @@ public final class RoomDomain implements RoomEventSink {
                         FfiEvent.MessageCase.PUBLISH_DATA,
                         response -> response.getPublishData().getAsyncId(),
                         (event, error) -> completePublishData(
-                                completion, generation, guard, event, error));
+                                completion, generation, local, guard, event, error));
                 return null;
             });
         } catch (Throwable t) {
@@ -1531,6 +1571,7 @@ public final class RoomDomain implements RoomEventSink {
     private void completePublishData(
             CompletableFuture<Void> completion,
             long generation,
+            LocalParticipant local,
             BufferGuard guard,
             FfiEvent event,
             Throwable error) {
@@ -1540,7 +1581,7 @@ public final class RoomDomain implements RoomEventSink {
                 Throwable cause = unwrap(error);
                 failure = new LiveKitException(
                         "Failed to publish data: " + messageOf(cause), cause);
-            } else if (!isSessionActive(generation)) {
+            } else if (!isSessionActive(generation, local)) {
                 failure = new LiveKitException("Room session closed while publishing data");
             } else if (event != null) {
                 state.runtime().dropOwnedHandles(event);
@@ -1565,9 +1606,14 @@ public final class RoomDomain implements RoomEventSink {
         }
     }
 
-    public CompletableFuture<Void> setMetadata(String metadata) {
-        LocalParticipant local = localParticipant;
-        if (local == null || !state.isConnected()) {
+    public CompletableFuture<Void> setMetadata(
+            LocalParticipant origin, String metadata) {
+        LocalParticipant local = origin;
+        if (local == null || localParticipant != local) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -1585,7 +1631,7 @@ public final class RoomDomain implements RoomEventSink {
                         FfiEvent.MessageCase.SET_LOCAL_METADATA,
                         response -> response.getSetLocalMetadata().getAsyncId(),
                         (event, error) -> completeSetLocal(
-                                caller, generation, "metadata", event, error,
+                                caller, generation, local, "metadata", event, error,
                                 e -> {
                                     SetLocalMetadataCallback callback = e.getSetLocalMetadata();
                                     return callback.hasError() && !callback.getError().isEmpty()
@@ -1601,9 +1647,13 @@ public final class RoomDomain implements RoomEventSink {
         return caller;
     }
 
-    public CompletableFuture<Void> setName(String name) {
-        LocalParticipant local = localParticipant;
-        if (local == null || !state.isConnected()) {
+    public CompletableFuture<Void> setName(LocalParticipant origin, String name) {
+        LocalParticipant local = origin;
+        if (local == null || localParticipant != local) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -1621,7 +1671,7 @@ public final class RoomDomain implements RoomEventSink {
                         FfiEvent.MessageCase.SET_LOCAL_NAME,
                         response -> response.getSetLocalName().getAsyncId(),
                         (event, error) -> completeSetLocal(
-                                caller, generation, "name", event, error,
+                                caller, generation, local, "name", event, error,
                                 e -> {
                                     SetLocalNameCallback callback = e.getSetLocalName();
                                     return callback.hasError() && !callback.getError().isEmpty()
@@ -1637,10 +1687,15 @@ public final class RoomDomain implements RoomEventSink {
         return caller;
     }
 
-    public CompletableFuture<Void> setAttributes(Map<String, String> attributes) {
+    public CompletableFuture<Void> setAttributes(
+            LocalParticipant origin, Map<String, String> attributes) {
         Objects.requireNonNull(attributes, "attributes");
-        LocalParticipant local = localParticipant;
-        if (local == null || !state.isConnected()) {
+        LocalParticipant local = origin;
+        if (local == null || localParticipant != local) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
@@ -1670,7 +1725,7 @@ public final class RoomDomain implements RoomEventSink {
                         FfiEvent.MessageCase.SET_LOCAL_ATTRIBUTES,
                         response -> response.getSetLocalAttributes().getAsyncId(),
                         (event, error) -> completeSetLocal(
-                                caller, generation, "attributes", event, error,
+                                caller, generation, local, "attributes", event, error,
                                 e -> {
                                     SetLocalAttributesCallback callback = e.getSetLocalAttributes();
                                     return callback.hasError() && !callback.getError().isEmpty()
@@ -1689,6 +1744,7 @@ public final class RoomDomain implements RoomEventSink {
     private void completeSetLocal(
             CompletableFuture<Void> caller,
             long generation,
+            LocalParticipant local,
             String field,
             FfiEvent event,
             Throwable error,
@@ -1703,7 +1759,7 @@ public final class RoomDomain implements RoomEventSink {
                             cause));
             return;
         }
-        if (!isSessionActive(generation)) {
+        if (!isSessionActive(generation, local)) {
             state.completeOffLaneExceptionally(caller,
                     new LiveKitException("Room session closed while setting " + field));
             return;
@@ -1723,9 +1779,15 @@ public final class RoomDomain implements RoomEventSink {
     }
 
     public CompletableFuture<Void> setTrackSubscriptionPermissions(
-            boolean allowAllParticipants, List<ParticipantTrackPermission> permissions) {
-        LocalParticipant local = localParticipant;
-        if (local == null || !state.isConnected()) {
+            LocalParticipant origin,
+            boolean allowAllParticipants,
+            List<ParticipantTrackPermission> permissions) {
+        LocalParticipant local = origin;
+        if (local == null || localParticipant != local) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Local participant belongs to an expired room session"));
+        }
+        if (!state.isConnected()) {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         FfiRuntime runtime = state.runtime();
@@ -1764,6 +1826,10 @@ public final class RoomDomain implements RoomEventSink {
         return state.generation() == generation
                 && state.isConnected()
                 && localParticipant != null;
+    }
+
+    private boolean isSessionActive(long generation, LocalParticipant caller) {
+        return caller != null && localParticipant == caller && isSessionActive(generation);
     }
 
     private Participant retrieveParticipant(String identity) {

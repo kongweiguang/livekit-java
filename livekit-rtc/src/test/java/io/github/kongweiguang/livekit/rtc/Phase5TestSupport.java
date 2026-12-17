@@ -166,6 +166,8 @@ final class Phase5TestSupport {
         final List<Long> unexpectedDrops = new CopyOnWriteArrayList<>();
         final Set<Long> liveHandles = ConcurrentHashMap.newKeySet();
         final Set<Long> rustTakenHandles = ConcurrentHashMap.newKeySet();
+        final java.util.concurrent.atomic.AtomicInteger disposeCalls =
+                new java.util.concurrent.atomic.AtomicInteger();
         volatile Consumer<FfiRequest> requestHook;
         volatile Function<FfiRequest, FfiResponse> responder;
         volatile boolean disposed;
@@ -402,6 +404,7 @@ final class Phase5TestSupport {
 
         @Override
         public void dispose() {
+            disposeCalls.incrementAndGet();
             disposed = true;
         }
     }

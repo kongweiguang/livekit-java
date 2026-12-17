@@ -45,7 +45,9 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantKind;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantState;
 import io.github.kongweiguang.livekit.rtc.internal.proto.RoomEvent;
 import io.github.kongweiguang.livekit.rtc.internal.proto.RoomInfo;
+import io.github.kongweiguang.livekit.rtc.internal.proto.RoomSidChanged;
 import io.github.kongweiguang.livekit.rtc.internal.proto.TokenRefreshed;
+import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import io.github.kongweiguang.livekit.rtc.track.LocalAudioTrack;
 import io.github.kongweiguang.livekit.rtc.track.StreamState;
@@ -56,6 +58,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -310,7 +313,9 @@ class AudioProcessingAndProcessorTest {
                         .frameProcessor(processor)
                         .capacity(8)
                         .build());
-        assertThat(processor.streamInfoUpdates).isNotEmpty();
+        awaitCondition("processor initial lifecycle callbacks",
+                () -> !processor.streamInfoUpdates.isEmpty()
+                        && !processor.credentialsUpdates.isEmpty());
         assertThat(processor.streamInfoUpdates.get(0)[0]).isEqualTo("room-1");
         assertThat(processor.credentialsUpdates)
                 .containsExactly(List.of("token-1", "ws://example"));
@@ -384,6 +389,101 @@ class AudioProcessingAndProcessorTest {
                         .build());
         participantStream.close();
         assertThat(participantProcessor.closed).isTrue();
+        DomainInternals.closeTrackHandle(track);
+    }
+
+    @Test
+    void frameProcessorLifecycleCallbackBlockingOnRoomSidDoesNotDeadlockStateLane()
+            throws Exception {
+        fake = new AudioTestFakeTransport();
+        runtime = FfiRuntime.create(fake, FfiRuntime.Config.defaults());
+        long roomHandle = 7400L;
+        long localHandle = 7401L;
+        long trackHandle = 7402L;
+        long streamHandle = 7403L;
+        for (long handle : new long[] {roomHandle, localHandle, trackHandle, streamHandle}) {
+            fake.trackHandle(handle);
+        }
+        fake.requestHandler = request -> switch (request.getMessageCase()) {
+            case CONNECT -> FfiResponse.newBuilder()
+                    .setConnect(ConnectResponse.newBuilder()
+                            .setAsyncId(request.getConnect().getRequestAsyncId())
+                            .buildPartial())
+                    .buildPartial();
+            case NEW_AUDIO_STREAM -> FfiResponse.newBuilder()
+                    .setNewAudioStream(NewAudioStreamResponse.newBuilder()
+                            .setStream(ownedStream(streamHandle))
+                            .buildPartial())
+                    .buildPartial();
+            default -> FfiResponse.getDefaultInstance();
+        };
+        room = RoomTestSupport.room(runtime);
+        CompletableFuture<Void> connected = room.connect("ws://example", "token-1");
+        ConnectRequest connect = fake.lastRequest(FfiRequest.MessageCase.CONNECT).getConnect();
+        fake.emit(FfiEvent.newBuilder()
+                .setConnect(ConnectCallback.newBuilder()
+                        .setAsyncId(connect.getRequestAsyncId())
+                        .setResult(ConnectCallback.Result.newBuilder()
+                                .setRoom(OwnedRoom.newBuilder()
+                                        .setHandle(FfiOwnedHandle.newBuilder().setId(roomHandle))
+                                        .setInfo(RoomInfo.newBuilder()
+                                                .setName("room-nosid")
+                                                .setMetadata("")
+                                                .setLossyDcBufferedAmountLowThreshold(0L)
+                                                .setReliableDcBufferedAmountLowThreshold(0L)
+                                                .setEmptyTimeout(0)
+                                                .setDepartureTimeout(0)
+                                                .setMaxParticipants(100)
+                                                .setCreationTime(0L)
+                                                .setNumParticipants(1)
+                                                .setNumPublishers(0)
+                                                .setActiveRecording(false)
+                                                .buildPartial())
+                                        .buildPartial())
+                                .setLocalParticipant(ownedParticipant(localHandle))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        connected.get(5, TimeUnit.SECONDS);
+
+        LocalAudioTrack track = new LocalAudioTrack(
+                room,
+                new TrackSnapshot("track-nosid", "mic", TrackKind.AUDIO, StreamState.ACTIVE, false),
+                trackHandle);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch finished = new CountDownLatch(1);
+        FrameProcessor<AudioFrame> processor = new FrameProcessor<>() {
+            @Override
+            public AudioFrame process(AudioFrame frame) {
+                return frame;
+            }
+
+            @Override
+            public void onStreamInfoUpdated(
+                    String roomName, String participantIdentity, String publicationSid) {
+                entered.countDown();
+                room.sid().join();
+                finished.countDown();
+            }
+        };
+        AudioStream stream = AudioStream.fromTrack(
+                track, AudioStream.Options.builder().frameProcessor(processor).build());
+        // Old Track implementation invoked the processor listener synchronously
+        // on this state-lane task, deadlocking when the listener awaited SID.
+        RoomInternals.stateMachine(room).executeOnLane(
+                () -> DomainInternals.attachTrackToRoom(track, room));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        fake.emit(FfiEvent.newBuilder()
+                .setRoomEvent(RoomEvent.newBuilder()
+                        .setRoomHandle(roomHandle)
+                        .setRoomSidChanged(RoomSidChanged.newBuilder()
+                                .setSid("sid-late")
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        assertThat(finished.await(5, TimeUnit.SECONDS)).isTrue();
+        stream.close();
+        DomainInternals.detachTrackFromRoom(track);
         DomainInternals.closeTrackHandle(track);
     }
 

@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -90,6 +91,13 @@ public final class FfiRuntime {
             ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static final ThreadLocal<Boolean> IN_SHUTDOWN_HOOK =
             ThreadLocal.withInitial(() -> Boolean.FALSE);
+    /**
+     * Tracks which runtimes have application-lane tasks executing on the
+     * current thread. Used by shutdown so callback-originated shutdown calls
+     * never wait on their own lane to drain.
+     */
+    private static final ThreadLocal<Map<FfiRuntime, Integer>> RUNTIME_LANE_DEPTH =
+            ThreadLocal.withInitial(IdentityHashMap::new);
 
     /** Upper bound on staged early media events per not-yet-registered stream. */
     private static final int MAX_STAGED_MEDIA_EVENTS_PER_STREAM = 2048;
@@ -309,11 +317,25 @@ public final class FfiRuntime {
             FfiRequest request = Objects.requireNonNull(
                     requestFactory.apply(consumedHandle.id()), "requestFactory returned null");
             byte[] requestBytes = request.toByteArray();
-            byte[] responseBytes = consumedHandle.consumeForNativeCall(
-                    handleId -> transport.request(requestBytes));
+            byte[] responseBytes = consumedHandle.withBorrow(handleId ->
+                    transport.request(requestBytes, () -> consumeHandleBeforeAbi(consumedHandle)));
             return parseResponse(responseBytes);
         } finally {
             requestGate.readLock().unlock();
+        }
+    }
+
+    /**
+     * Performs the single {@code OWNED -> CONSUMED} transition immediately
+     * before the native ABI call. Any pre-ABI allocation or argument failure
+     * inside the transport throws before this callback runs, leaving the
+     * handle owned and safely closeable.
+     */
+    private static void consumeHandleBeforeAbi(FfiHandle handle) {
+        if (!handle.markConsumed()) {
+            throw new IllegalStateException(
+                    "FFI handle " + handle.id() + " is no longer owned (state="
+                            + handle.state() + ")");
         }
     }
 
@@ -491,8 +513,8 @@ public final class FfiRuntime {
 
             byte[] responseBytes;
             try {
-                responseBytes = consumedHandle.consumeForNativeCall(
-                        handleId -> transport.request(requestBytes));
+                responseBytes = consumedHandle.withBorrow(handleId -> transport.request(
+                        requestBytes, () -> consumeHandleBeforeAbi(consumedHandle)));
             } catch (RuntimeException | Error submissionFailure) {
                 operation.rejectSubmission(submissionFailure);
                 return operation.future();
@@ -548,7 +570,7 @@ public final class FfiRuntime {
      * callbacks per room while staying off the control dispatcher thread.
      */
     public SerialExecutor newSerialExecutor() {
-        SerialExecutor executor = new SerialExecutor(applicationExecutor);
+        SerialExecutor executor = new SerialExecutor(applicationExecutor, this);
         synchronized (serialExecutorLock) {
             serialExecutors.add(executor);
         }
@@ -938,7 +960,8 @@ public final class FfiRuntime {
                 effectiveCapacity,
                 this::runOnApplicationExecutor,
                 transport,
-                onEvict);
+                onEvict,
+                this);
         synchronized (serialExecutorLock) {
             mediaLanes.add(registration.lane());
         }
@@ -1004,7 +1027,8 @@ public final class FfiRuntime {
             runShutdownSequence();
             return;
         }
-        boolean unsafeOrigin = dispatcher.isControlThread()
+        boolean unsafeOrigin = isOnRuntimeLane()
+                || dispatcher.isControlThread()
                 || Boolean.TRUE.equals(IN_CALLBACK.get());
         Future<?> future = LIFECYCLE_EXECUTOR.submit(() -> {
             IN_LIFECYCLE.set(Boolean.TRUE);
@@ -1395,6 +1419,57 @@ public final class FfiRuntime {
         }
     }
 
+    /**
+     * Marks entry into an application serial/media lane task for this runtime
+     * on the current thread. Package-private so the runtime's own lanes can
+     * bracket task execution without exposing lane internals publicly.
+     */
+    void enterLaneTask() {
+        Map<FfiRuntime, Integer> depths = RUNTIME_LANE_DEPTH.get();
+        Integer current = depths.get(this);
+        depths.put(this, current == null ? 1 : current + 1);
+    }
+
+    /** Ends one lane task frame for this runtime on the current thread. */
+    void exitLaneTask() {
+        Map<FfiRuntime, Integer> depths = RUNTIME_LANE_DEPTH.get();
+        Integer current = depths.get(this);
+        if (current == null || current <= 1) {
+            depths.remove(this);
+            if (depths.isEmpty()) {
+                RUNTIME_LANE_DEPTH.remove();
+            }
+        } else {
+            depths.put(this, current - 1);
+        }
+    }
+
+    /** True when the current thread is executing this runtime's lane task. */
+    public boolean isOnRuntimeLane() {
+        Integer depth = RUNTIME_LANE_DEPTH.get().get(this);
+        return depth != null && depth > 0;
+    }
+
+    /**
+     * Runs a task on the current thread with runtime shutdown-hook request
+     * admission enabled. Used by room shutdown hooks that serialize teardown
+     * onto their own state lane during graceful CLOSING.
+     */
+    public void runWithShutdownAdmission(Runnable task) {
+        Objects.requireNonNull(task, "task");
+        Boolean previous = IN_SHUTDOWN_HOOK.get();
+        IN_SHUTDOWN_HOOK.set(Boolean.TRUE);
+        try {
+            task.run();
+        } finally {
+            if (Boolean.TRUE.equals(previous)) {
+                IN_SHUTDOWN_HOOK.set(Boolean.TRUE);
+            } else {
+                IN_SHUTDOWN_HOOK.remove();
+            }
+        }
+    }
+
     private void ensureAdmitting() {
         RuntimeState current = state.get();
         if (current == RuntimeState.RUNNING) {
@@ -1519,9 +1594,11 @@ public final class FfiRuntime {
                 int laneCapacity,
                 Consumer<Runnable> scheduler,
                 FfiTransport transport,
-                Consumer<FfiEvent> onEvict) {
+                Consumer<FfiEvent> onEvict,
+                FfiRuntime runtime) {
             this.lane = new BoundedMediaLane(
-                    laneCapacity, scheduler, transport, handler, onTerminalFailure, onEvict);
+                    laneCapacity, scheduler, transport, handler, onTerminalFailure, onEvict,
+                    runtime);
         }
 
         private BoundedMediaLane lane() {

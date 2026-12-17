@@ -129,7 +129,13 @@ public final class JnaFfiTransport implements FfiTransport {
 
     @Override
     public byte[] request(byte[] requestBytes) {
+        return request(requestBytes, () -> { });
+    }
+
+    @Override
+    public byte[] request(byte[] requestBytes, Runnable beforeNativeCall) {
         Objects.requireNonNull(requestBytes, "requestBytes");
+        Objects.requireNonNull(beforeNativeCall, "beforeNativeCall");
         lifecycleGate.readLock().lock();
         try {
             if (!initialized) {
@@ -149,11 +155,15 @@ public final class JnaFfiTransport implements FfiTransport {
 
             PointerByReference responsePtr = new PointerByReference();
             SizeTByReference responseLen = new SizeTByReference(SizeT.ZERO);
+            SizeT requestSize = new SizeT(requestLength);
 
             long handleId;
             try {
+                // All Java/JNA argument preparation is complete; only now may
+                // the caller perform its final OWNED -> CONSUMED transition.
+                beforeNativeCall.run();
                 handleId = library.livekit_ffi_request(
-                        requestMemory, new SizeT(requestLength), responsePtr, responseLen);
+                        requestMemory, requestSize, responsePtr, responseLen);
             } finally {
                 // The native call is synchronous, but GC may still move collection before
                 // the native frame has finished reading the request buffer.

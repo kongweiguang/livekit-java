@@ -128,6 +128,7 @@ import java.util.concurrent.TimeUnit;
 
 int sampleRate = 48_000;
 int channels = 1;
+CompletableFuture<Void> subscriberReady = new CompletableFuture<>();
 
 CompletableFuture<Void> audioPublisher = CompletableFuture.runAsync(() -> {
     AudioSource source = new AudioSource(sampleRate, channels, 2_000);
@@ -136,6 +137,8 @@ CompletableFuture<Void> audioPublisher = CompletableFuture.runAsync(() -> {
             room.connect(url, publisherToken).get(15, TimeUnit.SECONDS);
             LocalAudioTrack track = LocalAudioTrack.createAudioTrack("mic", source);
             room.localParticipant().publishTrack(track).get(15, TimeUnit.SECONDS);
+            // Wait for the subscriber's AudioStream instead of a fixed sleep.
+            subscriberReady.get(15, TimeUnit.SECONDS);
 
             short[] pcm = new short[960]; // 20 ms @ 48 kHz mono
             for (int i = 0; i < pcm.length; i++) {
@@ -145,7 +148,6 @@ CompletableFuture<Void> audioPublisher = CompletableFuture.runAsync(() -> {
             for (int tick = 0; tick < 100; tick++) {
                 source.captureFrame(AudioFrame.fromPcm16(pcm, sampleRate, channels))
                         .get(5, TimeUnit.SECONDS);
-                Thread.sleep(20);
             }
             source.waitForPlayout().get(5, TimeUnit.SECONDS);
         } catch (Exception e) {
@@ -157,6 +159,7 @@ CompletableFuture<Void> audioPublisher = CompletableFuture.runAsync(() -> {
 });
 
 CompletableFuture<Void> audioSubscriber = CompletableFuture.runAsync(() -> {
+    CompletableFuture<RemoteAudioTrack> subscribedTrack = new CompletableFuture<>();
     try (Room room = new Room()) {
         room.addListener(new RoomListener() {
             @Override
@@ -164,35 +167,37 @@ CompletableFuture<Void> audioSubscriber = CompletableFuture.runAsync(() -> {
                     Room r, RemoteTrack remoteTrack,
                     RemoteTrackPublication publication, RemoteParticipant participant) {
                 if (remoteTrack instanceof RemoteAudioTrack audioTrack) {
-                    AudioStream stream = AudioStream.fromTrack(audioTrack,
-                            AudioStream.Options.builder()
-                                    .sampleRate(sampleRate)
-                                    .numChannels(channels)
-                                    .build());
-                    try (stream) {
-                        List<AudioFrame> frames = new ArrayList<>();
-                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                        // Pull frames with pollFrame/nextFrame, iterate, or use stream.onFrame(...)
-                        while (!stream.isEnded() && frames.size() < 100
-                                && System.nanoTime() < deadline) {
-                            stream.pollFrame(Duration.ofMillis(100))
-                                    .ifPresent(event -> frames.add(event.frame()));
-                        }
-                        if (!frames.isEmpty()) {
-                            AudioFrame combined = AudioFrame.combine(frames);
-                            try {
-                                combined.writeWav(Path.of("received.wav"));
-                            } catch (IOException e) {
-                                throw new RuntimeException(e);
-                            }
-                        }
-                    }
+                    subscribedTrack.complete(audioTrack);
                 }
             }
         });
         room.connect(url, subscriberToken).get(15, TimeUnit.SECONDS);
-        Thread.sleep(2_700);
+        RemoteAudioTrack audioTrack = subscribedTrack.get(15, TimeUnit.SECONDS);
+        try (AudioStream stream = AudioStream.fromTrack(audioTrack,
+                AudioStream.Options.builder()
+                        .sampleRate(sampleRate)
+                        .numChannels(channels)
+                        .build())) {
+            subscriberReady.complete(null);
+            List<AudioFrame> frames = new ArrayList<>();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!stream.isEnded() && frames.size() < 100
+                    && System.nanoTime() < deadline) {
+                stream.pollFrame(Duration.ofMillis(100))
+                        .ifPresent(event -> frames.add(event.frame()));
+            }
+            if (!frames.isEmpty()) {
+                AudioFrame combined = AudioFrame.combine(frames);
+                try {
+                    combined.writeWav(Path.of("received.wav"));
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        }
     } catch (Exception e) {
+        subscribedTrack.completeExceptionally(e);
+        subscriberReady.completeExceptionally(e);
         throw new RuntimeException(e);
     }
 });
@@ -235,6 +240,8 @@ for (int i = 0; i < rgba.length; i += 4) {
 }
 VideoFrame frame = new VideoFrame(width, height, VideoBufferType.RGBA, rgba);
 
+CompletableFuture<Void> videoReady = new CompletableFuture<>();
+
 CompletableFuture<Void> videoPublisher = CompletableFuture.runAsync(() -> {
     try (VideoSource source = new VideoSource(width, height);
          Room room = new Room()) {
@@ -246,10 +253,11 @@ CompletableFuture<Void> videoPublisher = CompletableFuture.runAsync(() -> {
                     .videoCodec(VideoCodec.VP8)
                     .simulcast(false)
                     .build()).get(15, TimeUnit.SECONDS);
+            // Wait for the subscriber's VideoStream instead of a fixed sleep.
+            videoReady.get(15, TimeUnit.SECONDS);
 
             for (int i = 0; i < 20; i++) {
                 source.captureFrame(frame, i * 100_000L, VideoRotation.ROTATION_0);
-                Thread.sleep(100);
             }
         } catch (Exception e) {
             throw new RuntimeException(e);
@@ -258,6 +266,7 @@ CompletableFuture<Void> videoPublisher = CompletableFuture.runAsync(() -> {
 });
 
 CompletableFuture<Void> videoSubscriber = CompletableFuture.runAsync(() -> {
+    CompletableFuture<RemoteVideoTrack> subscribedTrack = new CompletableFuture<>();
     try (Room room = new Room()) {
         room.addListener(new RoomListener() {
             @Override
@@ -265,31 +274,35 @@ CompletableFuture<Void> videoSubscriber = CompletableFuture.runAsync(() -> {
                     Room r, RemoteTrack remoteTrack,
                     RemoteTrackPublication publication, RemoteParticipant participant) {
                 if (remoteTrack instanceof RemoteVideoTrack videoTrack) {
-                    try (VideoStream stream = VideoStream.fromTrack(videoTrack,
-                            VideoStream.Options.builder()
-                                    .format(VideoBufferType.RGBA)
-                                    .build())) {
-                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                        int received = 0;
-                        while (!stream.isEnded() && received < 5
-                                && System.nanoTime() < deadline) {
-                            Optional<VideoFrameEvent> event =
-                                    stream.pollFrame(Duration.ofMillis(200));
-                            if (event.isPresent()) {
-                                VideoFrame converted = event.get().frame()
-                                        .convert(VideoBufferType.BGRA, true);
-                                System.out.println("Frame " + converted.width()
-                                        + "x" + converted.height() + " " + converted.type());
-                                received++;
-                            }
-                        }
-                    }
+                    subscribedTrack.complete(videoTrack);
                 }
             }
         });
         room.connect(url, subscriberToken).get(15, TimeUnit.SECONDS);
-        Thread.sleep(2_500);
+        RemoteVideoTrack videoTrack = subscribedTrack.get(15, TimeUnit.SECONDS);
+        try (VideoStream stream = VideoStream.fromTrack(videoTrack,
+                VideoStream.Options.builder()
+                        .format(VideoBufferType.RGBA)
+                        .build())) {
+            videoReady.complete(null);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            int received = 0;
+            while (!stream.isEnded() && received < 5
+                    && System.nanoTime() < deadline) {
+                Optional<VideoFrameEvent> event =
+                        stream.pollFrame(Duration.ofMillis(200));
+                if (event.isPresent()) {
+                    VideoFrame converted = event.get().frame()
+                            .convert(VideoBufferType.BGRA, true);
+                    System.out.println("Frame " + converted.width()
+                            + "x" + converted.height() + " " + converted.type());
+                    received++;
+                }
+            }
+        }
     } catch (Exception e) {
+        subscribedTrack.completeExceptionally(e);
+        videoReady.completeExceptionally(e);
         throw new RuntimeException(e);
     }
 });

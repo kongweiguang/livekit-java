@@ -1475,6 +1475,8 @@ class RoomParticipantsAndTracksTest {
 
         DomainInternals.attachTrackToRoom(track, room);
         assertThat(attachLatch.await(5, TimeUnit.SECONDS)).isTrue();
+        awaitCondition("credentials delivered on track context lane",
+                () -> credentials.contains("tok@ws://localhost:7880"));
         assertThat(contexts).containsExactly(room);
         assertThat(credentials).contains("tok@ws://localhost:7880");
 
@@ -1633,6 +1635,51 @@ class RoomParticipantsAndTracksTest {
     }
 
     @Test
+    void firstSubscriptionTerminalOutcomeIsClaimedAtomicallyBeforeOffLaneDelivery()
+            throws Exception {
+        connectMinimal();
+        long trackHandle = 6320L;
+        long pubHandle = 6321L;
+        fake.trackHandle(trackHandle);
+        fake.trackHandle(pubHandle);
+        LocalAudioTrack track = new LocalAudioTrack(
+                room,
+                new TrackSnapshot("", "claim-mic", TrackKind.AUDIO, StreamState.ACTIVE, false),
+                trackHandle);
+        CompletableFuture<LocalTrackPublication> publishFuture =
+                room.localParticipant().publishTrack(track);
+        long asyncId = lastRequest(FfiRequest.MessageCase.PUBLISH_TRACK)
+                .getPublishTrack().getRequestAsyncId();
+        fake.emit(publishTrackCallback(
+                asyncId,
+                ownedTrackPublication(
+                        pubHandle,
+                        "pub-claim",
+                        "claim-mic",
+                        TrackKind.AUDIO,
+                        TrackSource.MICROPHONE,
+                        false,
+                        0,
+                        0,
+                        "audio/opus",
+                        false,
+                        List.of(),
+                        List.of())));
+        LocalTrackPublication publication = publishFuture.get(5, TimeUnit.SECONDS);
+        CompletableFuture<Void> wait = publication.waitForSubscription();
+
+        // First subscribed outcome wins synchronously on the state lane even
+        // before its off-lane completion task runs; later failure is a no-op.
+        assertThat(DomainInternals.completeFirstSubscription(publication)).isTrue();
+        assertThat(DomainInternals.completeFirstSubscription(publication)).isFalse();
+        DomainInternals.failFirstSubscription(
+                publication, new io.github.kongweiguang.livekit.rtc.LiveKitException(
+                        "late disconnect"));
+        assertThat(wait.get(5, TimeUnit.SECONDS)).isNull();
+        DomainInternals.closeTrackHandle(track);
+    }
+
+    @Test
     void cancelledPublishTrackCompensatesLateSuccessAndReleasesHandles() throws Exception {
         connectMinimal();
         long trackHandle = 6301L;
@@ -1675,6 +1722,8 @@ class RoomParticipantsAndTracksTest {
         assertThat(unpublish.getLocalParticipantHandle()).isEqualTo(LOCAL_HANDLE);
         assertThat(unpublish.getTrackSid()).isEqualTo("pub-cancelled");
         assertThat(unpublish.getStopOnUnpublish()).isTrue();
+        assertThat(unpublish.hasRequestAsyncId()).isTrue();
+        assertThat(unpublish.getRequestAsyncId()).isPositive();
         assertThat(fake.allDrops).contains(trackHandle, pubHandle);
         assertThat(room.localParticipant().trackPublications()).isEmpty();
     }

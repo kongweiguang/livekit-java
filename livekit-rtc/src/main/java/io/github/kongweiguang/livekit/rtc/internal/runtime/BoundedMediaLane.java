@@ -10,6 +10,8 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
@@ -25,6 +27,12 @@ import org.slf4j.LoggerFactory;
  * native frame buffers. EOS and terminal failure live in independent slots and
  * are never evicted. Draining is scheduled on the shared application executor
  * and preserves per-stream FIFO order.
+ *
+ * <p>All lifecycle state, queue mutations and idle notifications are guarded
+ * by one {@link ReentrantLock} and its single {@link Condition}, eliminating
+ * any lock-order inversion between drain/close and idle waiters. Closing the
+ * lane discards both queued frames and pending terminal slots so a failure
+ * followed immediately by close can never leave the lane permanently busy.
  *
  * <p>An optional {@code onEvict} callback is invoked for overflow-evicted
  * frames after their handles are dropped. It may run on the event producer
@@ -42,11 +50,13 @@ final class BoundedMediaLane {
     private final Consumer<FfiEvent> handler;
     private final Consumer<Throwable> terminalHandler;
     private final Consumer<FfiEvent> onEvict;
+    private final FfiRuntime runtime;
     private final ReentrantLock lock = new ReentrantLock();
+    private final Condition idleCondition = lock.newCondition();
     private final ArrayDeque<FfiEvent> frames = new ArrayDeque<>();
-    private final Object idleMonitor = new Object();
 
     private boolean scheduled;
+    private boolean running;
     private boolean closed;
     private FfiEvent eosEvent;
     private boolean eosDelivered;
@@ -59,7 +69,7 @@ final class BoundedMediaLane {
             FfiTransport transport,
             Consumer<FfiEvent> handler,
             Consumer<Throwable> terminalHandler) {
-        this(capacity, scheduler, transport, handler, terminalHandler, null);
+        this(capacity, scheduler, transport, handler, terminalHandler, null, null);
     }
 
     BoundedMediaLane(
@@ -69,6 +79,17 @@ final class BoundedMediaLane {
             Consumer<FfiEvent> handler,
             Consumer<Throwable> terminalHandler,
             Consumer<FfiEvent> onEvict) {
+        this(capacity, scheduler, transport, handler, terminalHandler, onEvict, null);
+    }
+
+    BoundedMediaLane(
+            int capacity,
+            Consumer<Runnable> scheduler,
+            FfiTransport transport,
+            Consumer<FfiEvent> handler,
+            Consumer<Throwable> terminalHandler,
+            Consumer<FfiEvent> onEvict,
+            FfiRuntime runtime) {
         if (capacity <= 0) {
             throw new IllegalArgumentException("capacity must be positive: " + capacity);
         }
@@ -78,6 +99,7 @@ final class BoundedMediaLane {
         this.handler = Objects.requireNonNull(handler, "handler");
         this.terminalHandler = terminalHandler;
         this.onEvict = onEvict != null ? onEvict : event -> { };
+        this.runtime = runtime;
     }
 
     /** Enqueues one raw media event, evicting the oldest frame when full. */
@@ -163,17 +185,22 @@ final class BoundedMediaLane {
             closed = true;
             if (eosEvent != null && !eosDelivered) {
                 dropped.add(eosEvent);
-                eosEvent = null;
-                eosDelivered = true;
             }
+            eosEvent = null;
+            eosDelivered = true;
             if (!frames.isEmpty()) {
                 dropped.addAll(frames);
                 frames.clear();
             }
-            if (!scheduled) {
-                synchronized (idleMonitor) {
-                    idleMonitor.notifyAll();
-                }
+            // Discard pending terminal failure: a closed lane must report idle
+            // immediately rather than waiting for a drain that will skip it.
+            terminalFailure = null;
+            failureDelivered = true;
+            if (!running) {
+                // A queued but not-yet-started drain task will observe closed
+                // and exit immediately; the lane is already idle for waiters.
+                scheduled = false;
+                idleCondition.signalAll();
             }
         } finally {
             lock.unlock();
@@ -186,25 +213,34 @@ final class BoundedMediaLane {
     boolean isIdle() {
         lock.lock();
         try {
-            return !scheduled && frames.isEmpty()
-                    && (eosEvent == null || eosDelivered)
-                    && (terminalFailure == null || failureDelivered);
+            return isIdleLocked();
         } finally {
             lock.unlock();
         }
     }
 
     void awaitIdle() {
-        synchronized (idleMonitor) {
-            while (!isIdle()) {
+        lock.lock();
+        try {
+            while (!isIdleLocked()) {
                 try {
-                    idleMonitor.wait(50L);
+                    if (!idleCondition.await(50L, TimeUnit.MILLISECONDS)) {
+                        continue;
+                    }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     return;
                 }
             }
+        } finally {
+            lock.unlock();
         }
+    }
+
+    private boolean isIdleLocked() {
+        return !scheduled && !running && frames.isEmpty()
+                && (closed || ((eosEvent == null || eosDelivered)
+                        && (terminalFailure == null || failureDelivered)));
     }
 
     private boolean markScheduledLocked() {
@@ -231,11 +267,11 @@ final class BoundedMediaLane {
             Throwable failure = null;
             lock.lock();
             try {
+                running = true;
                 if (closed) {
                     scheduled = false;
-                    synchronized (idleMonitor) {
-                        idleMonitor.notifyAll();
-                    }
+                    running = false;
+                    idleCondition.signalAll();
                     return;
                 }
                 if (terminalFailure != null && !failureDelivered) {
@@ -245,12 +281,12 @@ final class BoundedMediaLane {
                     frame = frames.removeFirst();
                 } else if (eosEvent != null && !eosDelivered) {
                     eos = eosEvent;
+                    eosEvent = null;
                     eosDelivered = true;
                 } else {
                     scheduled = false;
-                    synchronized (idleMonitor) {
-                        idleMonitor.notifyAll();
-                    }
+                    running = false;
+                    idleCondition.signalAll();
                     return;
                 }
             } finally {
@@ -268,10 +304,17 @@ final class BoundedMediaLane {
     }
 
     private void deliver(FfiEvent event) {
+        if (runtime != null) {
+            runtime.enterLaneTask();
+        }
         try {
             handler.accept(event);
         } catch (Throwable t) {
             LOGGER.error("Media stream handler failed", t);
+        } finally {
+            if (runtime != null) {
+                runtime.exitLaneTask();
+            }
         }
     }
 
@@ -279,10 +322,17 @@ final class BoundedMediaLane {
         if (terminalHandler == null) {
             return;
         }
+        if (runtime != null) {
+            runtime.enterLaneTask();
+        }
         try {
             terminalHandler.accept(error);
         } catch (Throwable t) {
             LOGGER.error("Media stream terminal failure callback failed", t);
+        } finally {
+            if (runtime != null) {
+                runtime.exitLaneTask();
+            }
         }
     }
 

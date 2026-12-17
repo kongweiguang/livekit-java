@@ -17,6 +17,7 @@ import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomStateAccess;
 import io.github.kongweiguang.livekit.rtc.internal.room.StatsProtoMapping;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import io.github.kongweiguang.livekit.rtc.internal.runtime.SerialExecutor;
 import io.github.kongweiguang.livekit.rtc.internal.video.VideoInternals;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -143,6 +144,7 @@ public abstract class Track {
     }
 
     private final FfiRuntime runtime;
+    private final SerialExecutor contextLane;
     private final FfiHandle handle;
     private volatile String sid;
     private final String name;
@@ -174,6 +176,7 @@ public abstract class Track {
     protected Track(FfiRuntime runtime, TrackSnapshot snapshot, long handleId) {
         Objects.requireNonNull(snapshot, "snapshot");
         this.runtime = Objects.requireNonNull(runtime, "runtime");
+        this.contextLane = runtime.newSerialExecutor();
         this.handle = runtime.adoptHandle(handleId);
         this.sid = snapshot.sid();
         this.name = snapshot.name();
@@ -217,23 +220,23 @@ public abstract class Track {
                 RoomListener listener = new RoomListener() {
                     @Override
                     public void onTokenRefreshed(Room r) {
-                        notifyCredentials(r);
+                        notifyCredentialsAsync(r);
                     }
 
                     @Override
                     public void onRoomUpdated(Room r) {
-                        notifyRoomContext(r);
+                        notifyRoomContextAsync(r);
                     }
 
                     @Override
                     public void onMoved(Room r) {
-                        notifyRoomContext(r);
+                        notifyRoomContextAsync(r);
                     }
 
                     @Override
                     public void onReconnected(Room r) {
-                        notifyRoomContext(r);
-                        notifyCredentials(r);
+                        notifyRoomContextAsync(r);
+                        notifyCredentialsAsync(r);
                     }
                 };
                 AutoCloseable registration = room.addListener(listener);
@@ -242,8 +245,8 @@ public abstract class Track {
             }
         }
         closeQuietly(oldRegistration);
-        notifyRoomContext(room);
-        notifyCredentials(room);
+        notifyRoomContextAsync(room);
+        notifyCredentialsAsync(room);
     }
 
     private void detachRoomInternal(boolean fromClose) {
@@ -272,7 +275,7 @@ public abstract class Track {
         }
         closeQuietly(registration);
         if (hadRoom) {
-            notifyRoomContext(null);
+            notifyRoomContextAsync(null);
         }
         closeStreamList(audioToClose, "audio");
         closeStreamList(videoToClose, "video");
@@ -299,12 +302,14 @@ public abstract class Track {
         contextListeners.add(entry);
         Room current = attachedRoomInternal();
         if (current != null) {
-            try {
-                listener.onRoomContextChanged(current);
-            } catch (Throwable t) {
-                LOGGER.warn("Track room-context listener failed on registration", t);
-            }
-            notifyCredentialsTo(current, listener);
+            contextLane.execute(() -> {
+                try {
+                    listener.onRoomContextChanged(current);
+                } catch (Throwable t) {
+                    LOGGER.warn("Track room-context listener failed on registration", t);
+                }
+                notifyCredentialsTo(current, listener);
+            });
         }
         return () -> contextListeners.remove(entry);
     }
@@ -372,18 +377,54 @@ public abstract class Track {
         return runtime;
     }
 
-    private void notifyRoomContext(Room room) {
-        for (ContextListenerEntry entry : contextListeners) {
-            try {
-                entry.listener.onRoomContextChanged(room);
-            } catch (Throwable t) {
-                LOGGER.warn("Track room-context listener failed", t);
-            }
+    /**
+     * Dispatches room-context changes on the track's application serial lane
+     * so user {@code FrameProcessor} lifecycle callbacks never execute on the
+     * room state lane (which could block state progress if the callback waits
+     * on a room future).
+     */
+    private void notifyRoomContextAsync(Room room) {
+        List<ContextListenerEntry> snapshot = List.copyOf(contextListeners);
+        if (snapshot.isEmpty()) {
+            return;
         }
+        contextLane.execute(() -> {
+            for (ContextListenerEntry entry : snapshot) {
+                try {
+                    entry.listener.onRoomContextChanged(room);
+                } catch (Throwable t) {
+                    LOGGER.warn("Track room-context listener failed", t);
+                }
+            }
+        });
     }
 
-    private void notifyCredentials(Room room) {
-        notifyCredentialsTo(room, null);
+    private void notifyCredentialsAsync(Room room) {
+        List<ContextListenerEntry> snapshot = List.copyOf(contextListeners);
+        if (snapshot.isEmpty()) {
+            return;
+        }
+        contextLane.execute(() -> {
+            String token = "";
+            String url = "";
+            if (room != null) {
+                try {
+                    RoomStateAccess access = RoomInternals.stateAccess(room);
+                    token = access.token() == null ? "" : access.token();
+                    url = access.url() == null ? "" : access.url();
+                } catch (Throwable t) {
+                    LOGGER.warn("Failed to read room credentials for track context", t);
+                    return;
+                }
+            }
+            for (ContextListenerEntry entry : snapshot) {
+                try {
+                    entry.listener.onCredentialsUpdated(token, url);
+                } catch (Throwable t) {
+                    LOGGER.warn("Track room-context listener failed on credentials", t);
+                }
+            }
+        });
     }
 
     private void notifyCredentialsTo(Room room, RoomContextListener single) {

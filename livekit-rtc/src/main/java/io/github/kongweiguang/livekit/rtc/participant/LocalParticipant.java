@@ -132,20 +132,20 @@ public final class LocalParticipant extends Participant {
         requireActiveSession();
         Objects.requireNonNull(track, "track");
         Objects.requireNonNull(options, "options");
-        return RoomInternals.domain(room).publishTrack(track, options);
+        return RoomInternals.domain(room).publishTrack(this, track, options);
     }
 
     public CompletableFuture<Void> unpublishTrack(String trackSid) {
         requireActiveSession();
         Objects.requireNonNull(trackSid, "trackSid");
-        return RoomInternals.domain(room).unpublishTrack(trackSid);
+        return RoomInternals.domain(room).unpublishTrack(this, trackSid);
     }
 
     /** Publishes a new local data track with the given stable name. */
     public CompletableFuture<LocalDataTrack> publishDataTrack(String name) {
         requireActiveSession();
         Objects.requireNonNull(name, "name");
-        return RoomInternals.domain(room).publishDataTrack(name);
+        return RoomInternals.domain(room).publishDataTrack(this, name);
     }
 
     public CompletableFuture<Void> publishData(byte[] payload) {
@@ -156,25 +156,25 @@ public final class LocalParticipant extends Participant {
     public CompletableFuture<Void> publishData(byte[] payload, DataPublishOptions options) {
         requireActiveSession();
         Objects.requireNonNull(payload, "payload");
-        return RoomInternals.domain(room).publishData(payload, options);
+        return RoomInternals.domain(room).publishData(this, payload, options);
     }
 
     public CompletableFuture<Void> setMetadata(String metadata) {
         requireActiveSession();
         Objects.requireNonNull(metadata, "metadata");
-        return RoomInternals.domain(room).setMetadata(metadata);
+        return RoomInternals.domain(room).setMetadata(this, metadata);
     }
 
     public CompletableFuture<Void> setName(String name) {
         requireActiveSession();
         Objects.requireNonNull(name, "name");
-        return RoomInternals.domain(room).setName(name);
+        return RoomInternals.domain(room).setName(this, name);
     }
 
     public CompletableFuture<Void> setAttributes(Map<String, String> attributes) {
         requireActiveSession();
         Objects.requireNonNull(attributes, "attributes");
-        return RoomInternals.domain(room).setAttributes(attributes);
+        return RoomInternals.domain(room).setAttributes(this, attributes);
     }
 
     public CompletableFuture<Void> setTrackSubscriptionPermissions(
@@ -183,7 +183,7 @@ public final class LocalParticipant extends Participant {
         List<ParticipantTrackPermission> effective =
                 permissions == null ? List.of() : List.copyOf(permissions);
         return RoomInternals.domain(room)
-                .setTrackSubscriptionPermissions(allowAllParticipants, effective);
+                .setTrackSubscriptionPermissions(this, allowAllParticipants, effective);
     }
 
     // ------------------------------------------------------------------
@@ -193,7 +193,7 @@ public final class LocalParticipant extends Participant {
     public CompletableFuture<TextStreamInfo> sendText(String text, String topic) {
         requireActiveSession();
         return RoomInternals.domain(room).dataStreams()
-                .sendText(text, topic, SendTextOptions.defaults());
+                .sendText(this, text, topic, SendTextOptions.defaults());
     }
 
     public CompletableFuture<TextStreamInfo> sendText(String text) {
@@ -203,54 +203,55 @@ public final class LocalParticipant extends Participant {
     public CompletableFuture<TextStreamInfo> sendText(
             String text, String topic, SendTextOptions options) {
         requireActiveSession();
-        return RoomInternals.domain(room).dataStreams().sendText(text, topic, options);
+        return RoomInternals.domain(room).dataStreams().sendText(this, text, topic, options);
     }
 
     public CompletableFuture<TextStreamWriter> streamText(String topic) {
         requireActiveSession();
         return RoomInternals.domain(room).dataStreams()
-                .streamText(topic, StreamTextOptions.defaults());
+                .streamText(this, topic, StreamTextOptions.defaults());
     }
 
     public CompletableFuture<TextStreamWriter> streamText(
             String topic, StreamTextOptions options) {
         requireActiveSession();
-        return RoomInternals.domain(room).dataStreams().streamText(topic, options);
+        return RoomInternals.domain(room).dataStreams().streamText(this, topic, options);
     }
 
     public CompletableFuture<ByteStreamInfo> sendFile(Path filePath, String topic) {
         requireActiveSession();
         return RoomInternals.domain(room).dataStreams()
-                .sendFile(filePath, topic, SendFileOptions.defaults());
+                .sendFile(this, filePath, topic, SendFileOptions.defaults());
     }
 
     public CompletableFuture<ByteStreamInfo> sendFile(
             Path filePath, String topic, SendFileOptions options) {
         requireActiveSession();
-        return RoomInternals.domain(room).dataStreams().sendFile(filePath, topic, options);
+        return RoomInternals.domain(room).dataStreams().sendFile(this, filePath, topic, options);
     }
 
     public CompletableFuture<ByteStreamWriter> streamBytes(String name, String topic) {
         requireActiveSession();
         return RoomInternals.domain(room).dataStreams()
-                .streamBytes(name, topic, StreamBytesOptions.defaults());
+                .streamBytes(this, name, topic, StreamBytesOptions.defaults());
     }
 
     public CompletableFuture<ByteStreamWriter> streamBytes(
             String name, String topic, StreamBytesOptions options) {
         requireActiveSession();
-        return RoomInternals.domain(room).dataStreams().streamBytes(name, topic, options);
+        return RoomInternals.domain(room).dataStreams().streamBytes(this, name, topic, options);
     }
 
     public CompletableFuture<Void> publishTranscription(Transcription transcription) {
         requireActiveSession();
         Objects.requireNonNull(transcription, "transcription");
-        return RoomInternals.domain(room).dataStreams().publishTranscription(transcription);
+        return RoomInternals.domain(room).dataStreams()
+                .publishTranscription(this, transcription);
     }
 
     public CompletableFuture<Void> publishDtmf(int code, String digit) {
         requireActiveSession();
-        return RoomInternals.domain(room).dataStreams().publishDtmf(code, digit);
+        return RoomInternals.domain(room).dataStreams().publishDtmf(this, code, digit);
     }
 
     // ------------------------------------------------------------------
@@ -305,6 +306,7 @@ public final class LocalParticipant extends Participant {
     }
 
     private CompletableFuture<String> performRpcFfi(RpcCallInfo call) {
+        requireActiveSession();
         FfiRuntime runtime = RoomInternals.runtime(room);
         Duration timeout = call.responseTimeout();
         try {

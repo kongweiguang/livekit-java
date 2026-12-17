@@ -38,12 +38,14 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataTrackCallbac
 import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataTrackRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.RemoteDataTrackIsPublishedResponse;
 import io.github.kongweiguang.livekit.rtc.internal.proto.RoomEvent;
+import io.github.kongweiguang.livekit.rtc.internal.proto.RoomMetadataChanged;
 import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackError;
 import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackErrorCode;
 import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackResponse;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import io.github.kongweiguang.livekit.rtc.internal.runtime.RuntimeState;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
@@ -51,7 +53,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -400,9 +401,24 @@ class DataTrackTest {
         for (int i = 1; i < 500; i++) {
             fake.emit(frameEvent(streamHandle, new byte[] {(byte) i}, null));
         }
-        // Let the control dispatcher fill and evict the bounded lane while
-        // the push listener is still blocked.
-        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
+        // Deterministic FIFO barrier: the single control dispatcher routes
+        // media events synchronously into BoundedMediaLane.offer(...) before
+        // dequeuing the next FFI event. Waiting for this sentinel RoomEvent
+        // listener proves all 499 preceding frame events have already been
+        // routed and evicted by the bounded lane while the push listener is
+        // still blocked; no timing-based park/sleep is involved.
+        CountDownLatch floodDrained = new CountDownLatch(1);
+        room.onRoomMetadataChanged((oldMetadata, newMetadata) -> {
+            if ("flood-routed".equals(newMetadata)) {
+                floodDrained.countDown();
+            }
+        });
+        fake.emitRoomEvent(ROOM_HANDLE, RoomEvent.newBuilder()
+                .setRoomMetadataChanged(RoomMetadataChanged.newBuilder()
+                        .setMetadata("flood-routed")
+                        .buildPartial())
+                .buildPartial());
+        assertThat(floodDrained.await(5, TimeUnit.SECONDS)).isTrue();
         releaseFirst.countDown();
         fake.emit(FfiEvent.newBuilder()
                 .setDataTrackStreamEvent(DataTrackStreamEvent.newBuilder()
@@ -619,6 +635,32 @@ class DataTrackTest {
     }
 
     @Test
+    void shutdownFromDataTrackStreamOnFrameCompletesWithoutDeadlockAndDisposesOnce()
+            throws Exception {
+        room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
+        long trackHandle = 5470L;
+        fake.trackHandle(trackHandle);
+        RemoteDataTrack track = new RemoteDataTrack(
+                room, trackHandle, new DataTrackInfo("sid-onframe", "onframe", false), "remote");
+        DataTrackStream stream = track.subscribe();
+        long streamHandle = streamHandleForLatestSubscribe();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch shutdownReturned = new CountDownLatch(1);
+        stream.onFrame(frame -> {
+            entered.countDown();
+            runtime.shutdown();
+            shutdownReturned.countDown();
+        });
+
+        fake.emit(frameEvent(streamHandle, new byte[] {9}, 10L));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(shutdownReturned.await(5, TimeUnit.SECONDS)).isTrue();
+        Phase5TestSupport.awaitCondition("runtime closed after onFrame shutdown",
+                () -> runtime.state() == RuntimeState.CLOSED);
+        assertThat(fake.disposeCalls.get()).isEqualTo(1);
+    }
+
+    @Test
     void remoteParticipantDisconnectCleansRemoteDataTracks() throws Exception {
         room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
         List<RemoteDataTrack> publishedTracks = new CopyOnWriteArrayList<>();
@@ -655,6 +697,18 @@ class DataTrackTest {
         assertThat(room.remoteParticipants()).isEmpty();
         assertThat(fake.dropsFor(trackHandle)).isEqualTo(1);
         assertThat(RoomInternals.stateAccess(room).resources().size()).isEqualTo(baseline);
+
+        // A subsequent native data_track_unpublished event for the already
+        // cleaned sid must not emit a duplicate notification.
+        fake.emitRoomEvent(ROOM_HANDLE, RoomEvent.newBuilder()
+                .setDataTrackUnpublished(DataTrackUnpublished.newBuilder()
+                        .setSid("sid-disconnect-track")
+                        .buildPartial())
+                .buildPartial());
+        CountDownLatch barrier = new CountDownLatch(1);
+        RoomInternals.stateMachine(room).executeOnLane(barrier::countDown);
+        assertThat(barrier.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(unpublished).containsExactly("sid-disconnect-track");
     }
 
     private static io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackInfo protoInfo(

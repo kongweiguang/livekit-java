@@ -52,6 +52,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.TrackSource;
 import io.github.kongweiguang.livekit.rtc.internal.proto.TrackSubscribed;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import io.github.kongweiguang.livekit.rtc.internal.runtime.RuntimeState;
 import io.github.kongweiguang.livekit.rtc.participant.ParticipantSnapshot;
 import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
 import io.github.kongweiguang.livekit.rtc.track.LocalAudioTrack;
@@ -68,6 +69,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
@@ -620,6 +622,63 @@ class AudioStreamTest {
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    @Test
+    void shutdownFromOnFrameCallbackCompletesWithoutSelfDeadlockAndDisposesOnce()
+            throws Exception {
+        long trackHandle = 6050L;
+        long streamHandle = 7050L;
+        long frameHandle = 8050L;
+        long address = 0x230000L;
+        fake.trackHandle(trackHandle);
+        fake.trackHandle(streamHandle);
+        fake.trackHandle(frameHandle);
+        fake.preloadMemory(address,
+                AudioFrame.fromPcm16(new short[] {5, 6}, 48_000, 1).pcmBytes());
+        LocalAudioTrack track = standaloneTrack(trackHandle);
+        fake.requestHandler = request -> request.getMessageCase()
+                == FfiRequest.MessageCase.NEW_AUDIO_STREAM
+                        ? newStreamResponse(streamHandle)
+                        : FfiResponse.getDefaultInstance();
+
+        AudioStream stream = AudioStream.fromTrack(track);
+        cleanup.add(stream);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch shutdownReturned = new CountDownLatch(1);
+        stream.onFrame(event -> {
+            entered.countDown();
+            runtime.shutdown();
+            shutdownReturned.countDown();
+        });
+
+        fake.emit(frameEvent(streamHandle, frameHandle, address, 48_000, 1, 2));
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(shutdownReturned.await(5, TimeUnit.SECONDS)).isTrue();
+        awaitCondition("runtime closed after onFrame shutdown",
+                () -> runtime.state() == RuntimeState.CLOSED);
+        assertThat(fake.disposeCalls.get()).isEqualTo(1);
+    }
+
+    @Test
+    void processorContextRegistrationIsReleasedWhenCloseWinsRace() throws Exception {
+        long trackHandle = 6051L;
+        long streamHandle = 7051L;
+        fake.trackHandle(trackHandle);
+        fake.trackHandle(streamHandle);
+        LocalAudioTrack track = standaloneTrack(trackHandle);
+        fake.requestHandler = request -> request.getMessageCase()
+                == FfiRequest.MessageCase.NEW_AUDIO_STREAM
+                        ? newStreamResponse(streamHandle)
+                        : FfiResponse.getDefaultInstance();
+        AudioStream stream = AudioStream.fromTrack(track);
+        cleanup.add(stream);
+        stream.close();
+
+        AtomicBoolean tokenClosed = new AtomicBoolean();
+        stream.installProcessorContextToken(() -> tokenClosed.set(true));
+        assertThat(tokenClosed).isTrue();
+        assertThat(stream.isEnded()).isTrue();
+    }
 
     private LocalAudioTrack standaloneTrack(long trackHandle) {
         return new LocalAudioTrack(
