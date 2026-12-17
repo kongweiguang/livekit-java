@@ -420,13 +420,17 @@ public final class RoomDomain implements RoomEventSink {
             LOGGER.debug("track_unpublished for untracked participant {}", identity);
             return true;
         }
-        RemoteTrackPublication publication = participant.removePublication(sid);
+        RemoteTrackPublication publication = participant.getPublication(sid);
         if (publication == null) {
             LOGGER.debug("track_unpublished for untracked publication sid {}", sid);
             return true;
         }
         publication.markUnsubscribed();
+        // Release native handles before removing the publication from the
+        // participant's visible map so observers never see a removed
+        // publication whose native handles are still pending cleanup.
         closePublicationHandles(publication);
+        participant.removePublication(sid);
         notifier.trackUnpublished(publication, participant);
         return true;
     }

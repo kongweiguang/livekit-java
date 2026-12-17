@@ -18,8 +18,11 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.RoomEvent;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandleRegistry;
 import io.github.kongweiguang.livekit.rtc.internal.resource.OwnedHandleExtractor;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -83,6 +86,9 @@ public final class FfiRuntime {
     private static final ThreadLocal<Boolean> IN_SHUTDOWN_HOOK =
             ThreadLocal.withInitial(() -> Boolean.FALSE);
 
+    /** Upper bound on staged early media events per not-yet-registered stream. */
+    private static final int MAX_STAGED_MEDIA_EVENTS_PER_STREAM = 2048;
+
     private final FfiTransport transport;
     private final Config config;
     private final AtomicReference<RuntimeState> state = new AtomicReference<>(RuntimeState.NEW);
@@ -94,6 +100,14 @@ public final class FfiRuntime {
     private final CopyOnWriteArrayList<Runnable> shutdownHooks = new CopyOnWriteArrayList<>();
     private final ConcurrentHashMap<Long, RoomRegistration> roomRegistrations = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, MediaRegistration> mediaRegistrations = new ConcurrentHashMap<>();
+    /**
+     * Serializes media-stream registration against event routing so early
+     * events emitted while a stream is still being opened are either staged
+     * for the opening request or routed in exact arrival order.
+     */
+    private final Object mediaStreamLock = new Object();
+    private int activeMediaOpens;
+    private final Map<Long, ArrayDeque<FfiEvent>> stagedMediaEvents = new HashMap<>();
     private final CompletableFuture<Void> shutdownDone = new CompletableFuture<>();
     private final AtomicBoolean failureCleanupDone = new AtomicBoolean();
     private final AtomicBoolean transportDisposed = new AtomicBoolean();
@@ -419,17 +433,127 @@ public final class FfiRuntime {
             Consumer<Throwable> onTerminalFailure) {
         Objects.requireNonNull(handler, "handler");
         ensureRunningForRegistration();
+        return installMediaRegistration(streamHandle, handler, onTerminalFailure);
+    }
+
+    /**
+     * Opens a native media stream without losing frames emitted before the
+     * request returns its stream handle.
+     *
+     * <p>Rust can emit {@code audio_stream_event} / {@code video_stream_event}
+     * frames from its callback thread while {@code transport.request(...)} is
+     * still executing. Those early events are staged by stream handle and
+     * drained into {@code handler} atomically when the opened handle is
+     * registered, preserving strict FIFO order relative to later events. If
+     * opening fails, any staged events that can no longer belong to a live
+     * handle are drained and their owned native handles dropped.
+     *
+     * <p>The returned {@link OpenedMediaStream#registration()} unregisters the
+     * handler; the caller remains responsible for wrapping and closing the
+     * native stream handle.
+     */
+    public OpenedMediaStream openMediaStream(
+            FfiRequest createRequest,
+            Function<FfiResponse, Long> handleExtractor,
+            Consumer<FfiEvent> handler,
+            Consumer<Throwable> onTerminalFailure) {
+        Objects.requireNonNull(createRequest, "createRequest");
+        Objects.requireNonNull(handleExtractor, "handleExtractor");
+        Objects.requireNonNull(handler, "handler");
+
+        beginMediaStreamOpen();
+        try {
+            FfiResponse response = sendRequest(createRequest);
+            Long extracted = handleExtractor.apply(response);
+            if (extracted == null || extracted == 0L) {
+                throw new LiveKitException(
+                        "Media stream creation response did not include a valid handle");
+            }
+            long handleId = extracted;
+            AutoCloseable registration =
+                    installMediaRegistration(handleId, handler, onTerminalFailure);
+            return new OpenedMediaStream(handleId, registration);
+        } finally {
+            endMediaStreamOpen();
+        }
+    }
+
+    /** Result of {@link #openMediaStream}: native handle plus registration guard. */
+    public record OpenedMediaStream(long handleId, AutoCloseable registration)
+            implements AutoCloseable {
+
+        public OpenedMediaStream {
+            if (handleId == 0L) {
+                throw new IllegalArgumentException("handleId must be non-zero");
+            }
+            Objects.requireNonNull(registration, "registration");
+        }
+
+        /** Unregisters the media handler without closing the native handle. */
+        @Override
+        public void close() {
+            try {
+                registration.close();
+            } catch (Exception e) {
+                LOGGER.warn("Failed to close media registration for handle {}", handleId, e);
+            }
+        }
+    }
+
+    private void beginMediaStreamOpen() {
+        synchronized (mediaStreamLock) {
+            activeMediaOpens++;
+        }
+    }
+
+    private void endMediaStreamOpen() {
+        List<FfiEvent> orphaned = null;
+        synchronized (mediaStreamLock) {
+            activeMediaOpens--;
+            if (activeMediaOpens <= 0) {
+                activeMediaOpens = 0;
+                if (!stagedMediaEvents.isEmpty()) {
+                    orphaned = new ArrayList<>();
+                    for (ArrayDeque<FfiEvent> events : stagedMediaEvents.values()) {
+                        orphaned.addAll(events);
+                    }
+                    stagedMediaEvents.clear();
+                }
+            }
+        }
+        if (orphaned != null) {
+            for (FfiEvent event : orphaned) {
+                OwnedHandleExtractor.dropEventHandles(event, transport);
+            }
+        }
+    }
+
+    private AutoCloseable installMediaRegistration(
+            long streamHandle,
+            Consumer<FfiEvent> handler,
+            Consumer<Throwable> onTerminalFailure) {
         MediaRegistration registration =
                 new MediaRegistration(handler, onTerminalFailure, applicationExecutor);
-        MediaRegistration previous = mediaRegistrations.putIfAbsent(streamHandle, registration);
-        if (previous != null) {
-            throw new IllegalStateException(
-                    "Media stream handler already registered for handle " + streamHandle);
+        synchronized (mediaStreamLock) {
+            MediaRegistration previous =
+                    mediaRegistrations.putIfAbsent(streamHandle, registration);
+            if (previous != null) {
+                throw new IllegalStateException(
+                        "Media stream handler already registered for handle " + streamHandle);
+            }
+            ArrayDeque<FfiEvent> staged = stagedMediaEvents.remove(streamHandle);
+            if (staged != null) {
+                for (FfiEvent early : staged) {
+                    registration.dispatch(early);
+                }
+            }
         }
         AtomicBoolean closed = new AtomicBoolean();
         return () -> {
             if (closed.compareAndSet(false, true)) {
-                mediaRegistrations.remove(streamHandle, registration);
+                synchronized (mediaStreamLock) {
+                    mediaRegistrations.remove(streamHandle, registration);
+                }
             }
         };
     }
@@ -519,11 +643,31 @@ public final class FfiRuntime {
         for (RoomRegistration registration : rooms) {
             registration.fail(error);
         }
-        List<MediaRegistration> media = new ArrayList<>(mediaRegistrations.values());
-        mediaRegistrations.clear();
+        List<MediaRegistration> media;
+        List<FfiEvent> staged;
+        synchronized (mediaStreamLock) {
+            media = new ArrayList<>(mediaRegistrations.values());
+            mediaRegistrations.clear();
+            staged = drainStagedMediaEventsLocked();
+        }
         for (MediaRegistration registration : media) {
             registration.fail(error);
         }
+        for (FfiEvent event : staged) {
+            OwnedHandleExtractor.dropEventHandles(event, transport);
+        }
+    }
+
+    private List<FfiEvent> drainStagedMediaEventsLocked() {
+        if (stagedMediaEvents.isEmpty()) {
+            return List.of();
+        }
+        List<FfiEvent> drained = new ArrayList<>();
+        for (ArrayDeque<FfiEvent> events : stagedMediaEvents.values()) {
+            drained.addAll(events);
+        }
+        stagedMediaEvents.clear();
+        return drained;
     }
 
     private void dispatchPanicHandler(FfiPanicException error) {
@@ -611,6 +755,13 @@ public final class FfiRuntime {
         }
         pendingOperations.failAll(
                 new LiveKitException("LiveKit FFI runtime is shutting down"));
+        List<FfiEvent> staged;
+        synchronized (mediaStreamLock) {
+            staged = drainStagedMediaEventsLocked();
+        }
+        for (FfiEvent event : staged) {
+            OwnedHandleExtractor.dropEventHandles(event, transport);
+        }
         handleRegistry.invalidateAll();
         disposeTransportOnce();
         applicationExecutor.shutdown();
@@ -681,12 +832,31 @@ public final class FfiRuntime {
     }
 
     void routeMediaEvent(FfiEvent event, long streamHandle) {
-        MediaRegistration registration = mediaRegistrations.get(streamHandle);
-        if (registration == null || mediaRegistrations.get(streamHandle) != registration) {
-            OwnedHandleExtractor.dropEventHandles(event, transport);
-            return;
+        FfiEvent unmatched = null;
+        FfiEvent evicted = null;
+        synchronized (mediaStreamLock) {
+            MediaRegistration registration = mediaRegistrations.get(streamHandle);
+            if (registration != null) {
+                registration.dispatch(event);
+                return;
+            }
+            if (activeMediaOpens > 0) {
+                ArrayDeque<FfiEvent> events = stagedMediaEvents.computeIfAbsent(
+                        streamHandle, ignored -> new ArrayDeque<>());
+                if (events.size() >= MAX_STAGED_MEDIA_EVENTS_PER_STREAM) {
+                    evicted = events.removeFirst();
+                }
+                events.addLast(event);
+            } else {
+                unmatched = event;
+            }
         }
-        registration.dispatch(event);
+        if (evicted != null) {
+            OwnedHandleExtractor.dropEventHandles(evicted, transport);
+        }
+        if (unmatched != null) {
+            OwnedHandleExtractor.dropEventHandles(unmatched, transport);
+        }
     }
 
     private void ensureAdmitting() {

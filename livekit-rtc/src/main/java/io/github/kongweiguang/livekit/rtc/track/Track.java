@@ -5,11 +5,13 @@ package io.github.kongweiguang.livekit.rtc.track;
 
 import io.github.kongweiguang.livekit.rtc.Room;
 import io.github.kongweiguang.livekit.rtc.RoomListener;
+import io.github.kongweiguang.livekit.rtc.internal.audio.AudioInternals;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomStateAccess;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -30,6 +32,30 @@ public abstract class Track {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(Track.class);
 
+    static {
+        AudioInternals.registerTrackAccess(new AudioInternals.TrackAccess() {
+            @Override
+            public FfiRuntime runtime(Track track) {
+                return track.runtime;
+            }
+
+            @Override
+            public <T> T withNativeHandle(Track track, LongFunction<T> action) {
+                return track.handle.withBorrow(action);
+            }
+
+            @Override
+            public void registerStream(Track track, AutoCloseable stream) {
+                track.audioStreams.add(stream);
+            }
+
+            @Override
+            public void unregisterStream(Track track, AutoCloseable stream) {
+                track.audioStreams.remove(stream);
+            }
+        });
+    }
+
     private final FfiRuntime runtime;
     private final FfiHandle handle;
     private volatile String sid;
@@ -43,12 +69,22 @@ public abstract class Track {
     private AutoCloseable roomListenerRegistration;
     private final CopyOnWriteArrayList<ContextListenerEntry> contextListeners =
             new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<AutoCloseable> audioStreams =
+            new CopyOnWriteArrayList<>();
 
     protected Track(Room room, TrackSnapshot snapshot, long handleId) {
-        Objects.requireNonNull(room, "room");
+        this(RoomInternals.runtime(Objects.requireNonNull(room, "room")), snapshot, handleId);
+    }
+
+    /**
+     * Standalone constructor for local tracks created from a source before
+     * being published into a room (for example
+     * {@code LocalAudioTrack.createAudioTrack}).
+     */
+    protected Track(FfiRuntime runtime, TrackSnapshot snapshot, long handleId) {
         Objects.requireNonNull(snapshot, "snapshot");
-        this.runtime = RoomInternals.runtime(room);
-        this.handle = RoomInternals.adoptHandle(room, handleId);
+        this.runtime = Objects.requireNonNull(runtime, "runtime");
+        this.handle = runtime.adoptHandle(handleId);
         this.sid = snapshot.sid();
         this.name = snapshot.name();
         this.kind = snapshot.kind();
@@ -130,17 +166,30 @@ public abstract class Track {
      */
     public void detachRoom() {
         AutoCloseable registration;
+        boolean hadRoom;
         synchronized (roomLock) {
             Room old = attachedRoom.get();
-            if (old == null) {
-                return;
-            }
+            hadRoom = old != null;
             attachedRoom = new WeakReference<>(null);
             registration = roomListenerRegistration;
             roomListenerRegistration = null;
         }
         closeQuietly(registration);
-        notifyRoomContext(null);
+        if (hadRoom) {
+            notifyRoomContext(null);
+        }
+        closeAudioStreams();
+    }
+
+    private void closeAudioStreams() {
+        for (AutoCloseable stream : new ArrayList<>(audioStreams)) {
+            audioStreams.remove(stream);
+            try {
+                stream.close();
+            } catch (Throwable t) {
+                LOGGER.warn("Failed to close audio stream attached to track {}", sid, t);
+            }
+        }
     }
 
     /** Internal SDK hook: currently attached room or {@code null}. */
@@ -176,6 +225,7 @@ public abstract class Track {
 
     /** Internal SDK plumbing: drops the owned native track handle once. */
     public void closeNativeHandle() {
+        closeAudioStreams();
         handle.close();
     }
 

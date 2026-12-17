@@ -5,6 +5,14 @@ package io.github.kongweiguang.livekit.rtc;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
+import io.github.kongweiguang.livekit.rtc.audio.AudioFrameEvent;
+import io.github.kongweiguang.livekit.rtc.audio.AudioMixer;
+import io.github.kongweiguang.livekit.rtc.audio.AudioResampler;
+import io.github.kongweiguang.livekit.rtc.audio.AudioResamplerQuality;
+import io.github.kongweiguang.livekit.rtc.audio.AudioSource;
+import io.github.kongweiguang.livekit.rtc.audio.AudioStream;
+import io.github.kongweiguang.livekit.rtc.audio.NoiseCancellationOptions;
 import io.github.kongweiguang.livekit.rtc.data.DataPacket;
 import io.github.kongweiguang.livekit.rtc.data.DataPacketKind;
 import io.github.kongweiguang.livekit.rtc.data.DataPublishOptions;
@@ -107,7 +115,16 @@ class PublicApiHygieneTest {
             TrackPublicationSnapshot.class,
             DataPacket.class,
             DataPacketKind.class,
-            DataPublishOptions.class);
+            DataPublishOptions.class,
+            AudioFrame.class,
+            AudioFrameEvent.class,
+            NoiseCancellationOptions.class,
+            AudioSource.class,
+            AudioStream.class,
+            AudioStream.Options.class,
+            AudioResampler.class,
+            AudioResamplerQuality.class,
+            AudioMixer.class);
 
     @Test
     void publicSignaturesNeverExposeInternalProtobufOrJnaTypes() {

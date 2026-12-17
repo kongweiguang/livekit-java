@@ -5,6 +5,7 @@ package io.github.kongweiguang.livekit.rtc.participant;
 
 import io.github.kongweiguang.livekit.rtc.DisconnectReason;
 import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.internal.audio.AudioInternals;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.track.TrackPublication;
@@ -26,6 +27,28 @@ import java.util.function.LongFunction;
  */
 public abstract class Participant {
 
+    static {
+        AudioInternals.registerParticipantAccess(new AudioInternals.ParticipantAccess() {
+            @Override
+            public io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime runtime(
+                    Participant participant) {
+                return io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals.runtime(
+                        participant.room);
+            }
+
+            @Override
+            public <T> T withNativeHandle(Participant participant, LongFunction<T> action) {
+                return participant.handle.withBorrow(action);
+            }
+
+            @Override
+            public Room room(Participant participant) {
+                return participant.room;
+            }
+        });
+    }
+
+    private final Room room;
     private final FfiHandle handle;
     private volatile String sid;
     private volatile String name;
@@ -40,7 +63,8 @@ public abstract class Participant {
 
     protected Participant(Room room, ParticipantSnapshot snapshot, long handleId) {
         Objects.requireNonNull(snapshot, "snapshot");
-        this.handle = RoomInternals.adoptHandle(Objects.requireNonNull(room, "room"), handleId);
+        this.room = Objects.requireNonNull(room, "room");
+        this.handle = RoomInternals.adoptHandle(room, handleId);
         this.sid = snapshot.sid();
         this.name = snapshot.name();
         this.identity = snapshot.identity();
