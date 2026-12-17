@@ -9,7 +9,7 @@
     reused only when their SHA-256 still matches the manifest. Use -All to process every
     platform listed in the manifest's targets property.
 .PARAMETER Platform
-    Target key from ffi-manifest.properties. Defaults to windows-x86_64 when -All is not set.
+    Target key from ffi-manifest.properties. Defaults to the detected host platform when -All is not set.
 .PARAMETER All
     Download, verify and cache every target listed in the manifest. Cannot be combined with -Platform.
 .PARAMETER Stage
@@ -69,6 +69,23 @@ function Get-ManifestValue {
 function Get-Sha256Lower {
     param([string]$Path)
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Get-DefaultPlatform {
+    # Match the runtime host so invoking the script without -Platform on Linux or
+    # macOS never silently downloads the Windows archive.
+    if ($env:OS -eq 'Windows_NT') {
+        return 'windows-x86_64'
+    }
+    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    $isMac = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+        [System.Runtime.InteropServices.OSPlatform]::OSX)
+    if ($isMac) {
+        if ($arch -eq 'arm64') { return 'macos-arm64' }
+        return 'macos-x86_64'
+    }
+    if ($arch -eq 'arm64') { return 'linux-aarch64' }
+    return 'linux-x86_64'
 }
 
 function Expand-ArchiveLibrary {
@@ -253,7 +270,7 @@ if ($All) {
     }
 } else {
     if ([string]::IsNullOrWhiteSpace($Platform)) {
-        $Platform = 'windows-x86_64'
+        $Platform = Get-DefaultPlatform
     }
     $targets = @($Platform)
 }
