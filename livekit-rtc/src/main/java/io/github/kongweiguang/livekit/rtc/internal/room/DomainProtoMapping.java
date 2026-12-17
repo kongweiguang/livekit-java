@@ -224,11 +224,18 @@ public final class DomainProtoMapping {
                         .setRed(options.red())
                         .setSimulcast(options.simulcast())
                         .setSource(toProto(options.source()))
-                        .setStream(options.stream())
                         .setPreconnectBuffer(options.preconnectBuffer())
-                        .setScalabilityMode(options.scalabilityMode())
                         .setVideoEncoder(toProto(options.videoEncoder()))
                         .setDegradationPreference(toProto(options.degradationPreference()));
+        // Optional string fields must stay absent when unspecified: sending an
+        // empty scalability_mode causes libwebrtc to apply an unsupported RTP
+        // scalability mode and fail video publication.
+        if (options.stream() != null && !options.stream().isEmpty()) {
+            builder.setStream(options.stream());
+        }
+        if (options.scalabilityMode() != null && !options.scalabilityMode().isBlank()) {
+            builder.setScalabilityMode(options.scalabilityMode());
+        }
         for (io.github.kongweiguang.livekit.rtc.track.FrameMetadataFeature feature
                 : options.frameMetadataFeatures()) {
             builder.addFrameMetadataFeatures(toProto(feature));
@@ -256,6 +263,7 @@ public final class DomainProtoMapping {
             case H264 -> io.github.kongweiguang.livekit.rtc.internal.proto.VideoCodec.H264;
             case AV1 -> io.github.kongweiguang.livekit.rtc.internal.proto.VideoCodec.AV1;
             case VP9 -> io.github.kongweiguang.livekit.rtc.internal.proto.VideoCodec.VP9;
+            case H265 -> io.github.kongweiguang.livekit.rtc.internal.proto.VideoCodec.H265;
         };
     }
 

@@ -49,6 +49,19 @@ import io.github.kongweiguang.livekit.rtc.track.VideoCodec;
 import io.github.kongweiguang.livekit.rtc.track.VideoEncoderBackend;
 import io.github.kongweiguang.livekit.rtc.track.VideoEncoding;
 import io.github.kongweiguang.livekit.rtc.track.VideoQuality;
+import io.github.kongweiguang.livekit.rtc.video.AVSynchronizer;
+import io.github.kongweiguang.livekit.rtc.video.EncodedFrameType;
+import io.github.kongweiguang.livekit.rtc.video.EncodedRateControl;
+import io.github.kongweiguang.livekit.rtc.video.EncodedVideoFrame;
+import io.github.kongweiguang.livekit.rtc.video.EncodedVideoSource;
+import io.github.kongweiguang.livekit.rtc.video.EncodedVideoSourceFeedback;
+import io.github.kongweiguang.livekit.rtc.video.FrameMetadata;
+import io.github.kongweiguang.livekit.rtc.video.VideoBufferType;
+import io.github.kongweiguang.livekit.rtc.video.VideoFrame;
+import io.github.kongweiguang.livekit.rtc.video.VideoFrameEvent;
+import io.github.kongweiguang.livekit.rtc.video.VideoRotation;
+import io.github.kongweiguang.livekit.rtc.video.VideoSource;
+import io.github.kongweiguang.livekit.rtc.video.VideoStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -124,7 +137,21 @@ class PublicApiHygieneTest {
             AudioStream.Options.class,
             AudioResampler.class,
             AudioResamplerQuality.class,
-            AudioMixer.class);
+            AudioMixer.class,
+            VideoBufferType.class,
+            VideoRotation.class,
+            EncodedFrameType.class,
+            FrameMetadata.class,
+            VideoFrame.class,
+            VideoFrameEvent.class,
+            VideoSource.class,
+            VideoStream.class,
+            VideoStream.Options.class,
+            EncodedVideoFrame.class,
+            EncodedRateControl.class,
+            EncodedVideoSourceFeedback.class,
+            EncodedVideoSource.class,
+            AVSynchronizer.class);
 
     @Test
     void publicSignaturesNeverExposeInternalProtobufOrJnaTypes() {

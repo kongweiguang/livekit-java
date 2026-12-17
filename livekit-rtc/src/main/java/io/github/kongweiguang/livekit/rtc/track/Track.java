@@ -10,6 +10,7 @@ import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomStateAccess;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import io.github.kongweiguang.livekit.rtc.internal.video.VideoInternals;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
@@ -54,6 +55,27 @@ public abstract class Track {
                 track.audioStreams.remove(stream);
             }
         });
+        VideoInternals.registerTrackAccess(new VideoInternals.TrackAccess() {
+            @Override
+            public FfiRuntime runtime(Track track) {
+                return track.runtime;
+            }
+
+            @Override
+            public <T> T withNativeHandle(Track track, LongFunction<T> action) {
+                return track.handle.withBorrow(action);
+            }
+
+            @Override
+            public void registerStream(Track track, AutoCloseable stream) {
+                track.videoStreams.add(stream);
+            }
+
+            @Override
+            public void unregisterStream(Track track, AutoCloseable stream) {
+                track.videoStreams.remove(stream);
+            }
+        });
     }
 
     private final FfiRuntime runtime;
@@ -70,6 +92,8 @@ public abstract class Track {
     private final CopyOnWriteArrayList<ContextListenerEntry> contextListeners =
             new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<AutoCloseable> audioStreams =
+            new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<AutoCloseable> videoStreams =
             new CopyOnWriteArrayList<>();
 
     protected Track(Room room, TrackSnapshot snapshot, long handleId) {
@@ -179,6 +203,7 @@ public abstract class Track {
             notifyRoomContext(null);
         }
         closeAudioStreams();
+        closeVideoStreams();
     }
 
     private void closeAudioStreams() {
@@ -188,6 +213,17 @@ public abstract class Track {
                 stream.close();
             } catch (Throwable t) {
                 LOGGER.warn("Failed to close audio stream attached to track {}", sid, t);
+            }
+        }
+    }
+
+    private void closeVideoStreams() {
+        for (AutoCloseable stream : new ArrayList<>(videoStreams)) {
+            videoStreams.remove(stream);
+            try {
+                stream.close();
+            } catch (Throwable t) {
+                LOGGER.warn("Failed to close video stream attached to track {}", sid, t);
             }
         }
     }
@@ -226,6 +262,7 @@ public abstract class Track {
     /** Internal SDK plumbing: drops the owned native track handle once. */
     public void closeNativeHandle() {
         closeAudioStreams();
+        closeVideoStreams();
         handle.close();
     }
 

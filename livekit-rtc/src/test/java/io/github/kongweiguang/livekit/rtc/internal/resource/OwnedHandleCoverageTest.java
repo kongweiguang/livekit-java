@@ -407,6 +407,44 @@ class OwnedHandleCoverageTest {
     }
 
     @Test
+    void phase4VideoHandlePoliciesAreRegisteredAndExtracted() {
+        assertThat(OwnedHandleExtractor.ownershipPolicies())
+                .containsEntry("new_video_stream.stream.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.CALLER_OWNED)
+                .containsEntry("video_stream_from_participant.stream.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.CALLER_OWNED)
+                .containsEntry("new_video_source.source.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.CALLER_OWNED)
+                .containsEntry("video_convert.buffer.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.CALLER_OWNED)
+                .containsEntry("create_video_track.track.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.CALLER_OWNED)
+                .containsEntry("video_stream_event.frame_received.buffer.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.STREAM_FRAME);
+
+        FfiEvent frameEvent = FfiEvent.newBuilder()
+                .setVideoStreamEvent(VideoStreamEvent.newBuilder()
+                        .setStreamHandle(502L)
+                        .setFrameReceived(VideoFrameReceived.newBuilder()
+                                .setBuffer(OwnedVideoBuffer.newBuilder()
+                                        .setHandle(handle(611L))
+                                        .buildPartial())
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial();
+        assertThat(OwnedHandleExtractor.extractEventHandles(frameEvent)).containsExactly(611L);
+
+        FfiResponse convert = FfiResponse.newBuilder()
+                .setVideoConvert(VideoConvertResponse.newBuilder()
+                        .setBuffer(OwnedVideoBuffer.newBuilder()
+                                .setHandle(handle(612L))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial();
+        assertThat(OwnedHandleExtractor.extractResponseHandles(convert)).containsExactly(612L);
+    }
+
+    @Test
     void errorVariantsAndZeroHandleIdsAreIgnored() {
         assertThat(OwnedHandleExtractor.extractResponseHandles(FfiResponse.newBuilder()
                 .setNewSoxResampler(NewSoxResamplerResponse.newBuilder()
