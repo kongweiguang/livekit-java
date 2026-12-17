@@ -186,13 +186,14 @@ CompletableFuture<Void> audioSubscriber = CompletableFuture.runAsync(() -> {
                 stream.pollFrame(Duration.ofMillis(100))
                         .ifPresent(event -> frames.add(event.frame()));
             }
-            if (!frames.isEmpty()) {
-                AudioFrame combined = AudioFrame.combine(frames);
-                try {
-                    combined.writeWav(Path.of("received.wav"));
-                } catch (IOException e) {
-                    throw new RuntimeException(e);
-                }
+            if (frames.isEmpty()) {
+                throw new IllegalStateException("Timed out waiting for audio frames");
+            }
+            AudioFrame combined = AudioFrame.combine(frames);
+            try {
+                combined.writeWav(Path.of("received.wav"));
+            } catch (IOException e) {
+                throw new RuntimeException(e);
             }
         }
     } catch (Exception e) {
@@ -298,6 +299,9 @@ CompletableFuture<Void> videoSubscriber = CompletableFuture.runAsync(() -> {
                             + "x" + converted.height() + " " + converted.type());
                     received++;
                 }
+            }
+            if (received == 0) {
+                throw new IllegalStateException("Timed out waiting for video frames");
             }
         }
     } catch (Exception e) {

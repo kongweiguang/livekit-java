@@ -11,6 +11,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.github.kongweiguang.livekit.rtc.DisconnectReason;
 import io.github.kongweiguang.livekit.rtc.LiveKitException;
 import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.RoomListener;
 import io.github.kongweiguang.livekit.rtc.RoomTestSupport;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ApmProcessReverseStreamRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ApmProcessReverseStreamResponse;
@@ -27,6 +28,8 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.AudioStreamType;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DisconnectCallback;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DisconnectResponse;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiEvent;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiOwnedHandle;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiRequest;
@@ -485,6 +488,325 @@ class AudioProcessingAndProcessorTest {
         stream.close();
         DomainInternals.detachTrackFromRoom(track);
         DomainInternals.closeTrackHandle(track);
+    }
+
+    @Test
+    void autoClosedProcessorCloseCallingRoomDisconnectJoinDoesNotDeadlockStateLane()
+            throws Exception {
+        fake = new AudioTestFakeTransport();
+        runtime = FfiRuntime.create(fake, FfiRuntime.Config.defaults());
+        long roomHandle = 7500L;
+        long localHandle = 7501L;
+        long trackHandle = 7502L;
+        long streamHandle = 7503L;
+        for (long handle : new long[] {roomHandle, localHandle, trackHandle, streamHandle}) {
+            fake.trackHandle(handle);
+        }
+        fake.requestHandler = request -> switch (request.getMessageCase()) {
+            case CONNECT -> FfiResponse.newBuilder()
+                    .setConnect(ConnectResponse.newBuilder()
+                            .setAsyncId(request.getConnect().getRequestAsyncId())
+                            .buildPartial())
+                    .buildPartial();
+            case NEW_AUDIO_STREAM -> FfiResponse.newBuilder()
+                    .setNewAudioStream(NewAudioStreamResponse.newBuilder()
+                            .setStream(ownedStream(streamHandle))
+                            .buildPartial())
+                    .buildPartial();
+            case DISCONNECT -> FfiResponse.newBuilder()
+                    .setDisconnect(DisconnectResponse.newBuilder()
+                            .setAsyncId(request.getDisconnect().getRequestAsyncId())
+                            .buildPartial())
+                    .buildPartial();
+            default -> FfiResponse.getDefaultInstance();
+        };
+        fake.requestHook = request -> {
+            if (request.getMessageCase() == FfiRequest.MessageCase.DISCONNECT) {
+                long asyncId = request.getDisconnect().getRequestAsyncId();
+                fake.emit(FfiEvent.newBuilder()
+                        .setDisconnect(DisconnectCallback.newBuilder()
+                                .setAsyncId(asyncId)
+                                .buildPartial())
+                        .buildPartial());
+            }
+        };
+        room = RoomTestSupport.room(runtime);
+        CompletableFuture<Void> connected = room.connect("ws://example", "token-1");
+        ConnectRequest connect = fake.lastRequest(FfiRequest.MessageCase.CONNECT).getConnect();
+        fake.emit(FfiEvent.newBuilder()
+                .setConnect(ConnectCallback.newBuilder()
+                        .setAsyncId(connect.getRequestAsyncId())
+                        .setResult(ConnectCallback.Result.newBuilder()
+                                .setRoom(OwnedRoom.newBuilder()
+                                        .setHandle(FfiOwnedHandle.newBuilder().setId(roomHandle))
+                                        .setInfo(RoomInfo.newBuilder()
+                                                .setSid("sid-close")
+                                                .setName("room-close")
+                                                .setMetadata("")
+                                                .setLossyDcBufferedAmountLowThreshold(0L)
+                                                .setReliableDcBufferedAmountLowThreshold(0L)
+                                                .setEmptyTimeout(0)
+                                                .setDepartureTimeout(0)
+                                                .setMaxParticipants(100)
+                                                .setCreationTime(0L)
+                                                .setNumParticipants(1)
+                                                .setNumPublishers(0)
+                                                .setActiveRecording(false)
+                                                .buildPartial())
+                                        .buildPartial())
+                                .setLocalParticipant(ownedParticipant(localHandle))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        connected.get(5, TimeUnit.SECONDS);
+
+        LocalAudioTrack track = new LocalAudioTrack(
+                room,
+                new TrackSnapshot("track-close", "mic", TrackKind.AUDIO, StreamState.ACTIVE, false),
+                trackHandle);
+        CompletableFuture<Void> attached = new CompletableFuture<>();
+        RoomInternals.stateMachine(room).executeOnLane(() -> {
+            DomainInternals.attachTrackToRoom(track, room);
+            attached.complete(null);
+        });
+        attached.get(5, TimeUnit.SECONDS);
+
+        List<String> events = new CopyOnWriteArrayList<>();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch closed = new CountDownLatch(1);
+        FrameProcessor<AudioFrame> processor = new FrameProcessor<>() {
+            @Override
+            public AudioFrame process(AudioFrame frame) {
+                return frame;
+            }
+
+            @Override
+            public void onStreamInfoUpdated(
+                    String roomName, String participantIdentity, String publicationSid) {
+                entered.countDown();
+            }
+
+            @Override
+            public void onStreamInfoCleared() {
+                events.add("stream-info-cleared");
+            }
+
+            @Override
+            public void onCredentialsCleared() {
+                events.add("credentials-cleared");
+            }
+
+            @Override
+            public void close() {
+                room.disconnect().join();
+                events.add("closed");
+                closed.countDown();
+            }
+        };
+        AudioStream stream = AudioStream.fromTrack(track,
+                AudioStream.Options.builder()
+                        .frameProcessor(processor)
+                        .autoCloseFrameProcessor(true)
+                        .build());
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+
+        CompletableFuture<Void> detachDone = new CompletableFuture<>();
+        RoomInternals.stateMachine(room).executeOnLane(() -> {
+            DomainInternals.detachTrackFromRoom(track);
+            DomainInternals.closeTrackHandle(track);
+            detachDone.complete(null);
+        });
+        detachDone.get(5, TimeUnit.SECONDS);
+        assertThat(closed.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(events).containsSequence(
+                "stream-info-cleared", "credentials-cleared", "closed");
+        assertThat(stream.isEnded()).isTrue();
+    }
+
+    @Test
+    void processorContextSnapshotsNeverLeakNextSessionCredentialsOrMetadata()
+            throws Exception {
+        fake = new AudioTestFakeTransport();
+        runtime = FfiRuntime.create(fake, FfiRuntime.Config.defaults());
+        long roomHandleA = 7600L;
+        long localHandleA = 7601L;
+        long trackHandleA = 7602L;
+        long streamHandleA = 7603L;
+        long roomHandleB = 7610L;
+        long localHandleB = 7611L;
+        for (long handle : new long[] {
+                roomHandleA, localHandleA, trackHandleA, streamHandleA,
+                roomHandleB, localHandleB}) {
+            fake.trackHandle(handle);
+        }
+        fake.requestHandler = request -> switch (request.getMessageCase()) {
+            case CONNECT -> FfiResponse.newBuilder()
+                    .setConnect(ConnectResponse.newBuilder()
+                            .setAsyncId(request.getConnect().getRequestAsyncId())
+                            .buildPartial())
+                    .buildPartial();
+            case NEW_AUDIO_STREAM -> FfiResponse.newBuilder()
+                    .setNewAudioStream(NewAudioStreamResponse.newBuilder()
+                            .setStream(ownedStream(streamHandleA))
+                            .buildPartial())
+                    .buildPartial();
+            case DISCONNECT -> FfiResponse.newBuilder()
+                    .setDisconnect(DisconnectResponse.newBuilder()
+                            .setAsyncId(request.getDisconnect().getRequestAsyncId())
+                            .buildPartial())
+                    .buildPartial();
+            default -> FfiResponse.getDefaultInstance();
+        };
+        room = RoomTestSupport.room(runtime);
+
+        // Session A connect.
+        CompletableFuture<Void> connectedA = room.connect("ws://session-a", "session-a-secret-token");
+        ConnectRequest connectA = fake.lastRequest(FfiRequest.MessageCase.CONNECT).getConnect();
+        fake.emit(FfiEvent.newBuilder()
+                .setConnect(ConnectCallback.newBuilder()
+                        .setAsyncId(connectA.getRequestAsyncId())
+                        .setResult(connectCallbackResult(
+                                roomHandleA, localHandleA, "room-a", "sid-a"))
+                        .buildPartial())
+                .buildPartial());
+        connectedA.get(5, TimeUnit.SECONDS);
+
+        LocalAudioTrack trackA = new LocalAudioTrack(
+                room,
+                new TrackSnapshot("track-a", "mic", TrackKind.AUDIO, StreamState.ACTIVE, false),
+                trackHandleA);
+        CompletableFuture<Void> attached = new CompletableFuture<>();
+        RoomInternals.stateMachine(room).executeOnLane(() -> {
+            DomainInternals.attachTrackToRoom(trackA, room);
+            attached.complete(null);
+        });
+        attached.get(5, TimeUnit.SECONDS);
+
+        CountDownLatch processorEntered = new CountDownLatch(1);
+        CountDownLatch releaseProcessor = new CountDownLatch(1);
+        CountDownLatch processorClosed = new CountDownLatch(1);
+        List<String> credentials = new CopyOnWriteArrayList<>();
+        List<String> streamInfos = new CopyOnWriteArrayList<>();
+        FrameProcessor<AudioFrame> processorA = new FrameProcessor<>() {
+            @Override
+            public AudioFrame process(AudioFrame frame) {
+                return frame;
+            }
+
+            @Override
+            public void onStreamInfoUpdated(
+                    String roomName, String participantIdentity, String publicationSid) {
+                streamInfos.add(roomName + ":" + participantIdentity + ":" + publicationSid);
+                processorEntered.countDown();
+                try {
+                    releaseProcessor.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+
+            @Override
+            public void onCredentialsUpdated(String token, String url) {
+                credentials.add(token + "@" + url);
+            }
+
+            @Override
+            public void close() {
+                processorClosed.countDown();
+            }
+        };
+        AudioStream streamA = AudioStream.fromTrack(trackA,
+                AudioStream.Options.builder()
+                        .frameProcessor(processorA)
+                        .autoCloseFrameProcessor(true)
+                        .build());
+        assertThat(processorEntered.await(5, TimeUnit.SECONDS)).isTrue();
+
+        CountDownLatch refreshSeen = new CountDownLatch(1);
+        AutoCloseable refreshRegistration = room.addListener(new RoomListener() {
+            @Override
+            public void onTokenRefreshed(Room r) {
+                refreshSeen.countDown();
+            }
+        });
+        fake.emit(FfiEvent.newBuilder()
+                .setRoomEvent(RoomEvent.newBuilder()
+                        .setRoomHandle(roomHandleA)
+                        .setTokenRefreshed(TokenRefreshed.newBuilder()
+                                .setToken("session-a-refreshed-token")
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        assertThat(refreshSeen.await(5, TimeUnit.SECONDS)).isTrue();
+        refreshRegistration.close();
+
+        try {
+            // Disconnect Session A and detach its track while the processor lane is blocked.
+            CompletableFuture<Void> disconnectedA = room.disconnect();
+            long disconnectId = fake.lastRequest(FfiRequest.MessageCase.DISCONNECT)
+                    .getDisconnect().getRequestAsyncId();
+            fake.emit(FfiEvent.newBuilder()
+                    .setDisconnect(DisconnectCallback.newBuilder()
+                            .setAsyncId(disconnectId)
+                            .buildPartial())
+                    .buildPartial());
+            disconnectedA.get(5, TimeUnit.SECONDS);
+            CompletableFuture<Void> detached = new CompletableFuture<>();
+            RoomInternals.stateMachine(room).executeOnLane(() -> {
+                DomainInternals.detachTrackFromRoom(trackA);
+                DomainInternals.closeTrackHandle(trackA);
+                detached.complete(null);
+            });
+            detached.get(5, TimeUnit.SECONDS);
+
+            // Reuse the same Room for Session B with different URL and token.
+            CompletableFuture<Void> connectedB =
+                    room.connect("ws://session-b", "session-b-secret-token");
+            ConnectRequest connectB = fake.lastRequest(FfiRequest.MessageCase.CONNECT).getConnect();
+            fake.emit(FfiEvent.newBuilder()
+                    .setConnect(ConnectCallback.newBuilder()
+                            .setAsyncId(connectB.getRequestAsyncId())
+                            .setResult(connectCallbackResult(
+                                    roomHandleB, localHandleB, "room-b", "sid-b"))
+                            .buildPartial())
+                    .buildPartial());
+            connectedB.get(5, TimeUnit.SECONDS);
+        } finally {
+            releaseProcessor.countDown();
+        }
+        assertThat(processorClosed.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(streamA.isEnded()).isTrue();
+        assertThat(credentials)
+                .noneMatch(entry -> entry.contains("session-b-secret-token")
+                        || entry.contains("ws://session-b"));
+        assertThat(streamInfos).noneMatch(entry -> entry.contains("room-b"));
+    }
+
+    private static ConnectCallback.Result connectCallbackResult(
+            long roomHandle,
+            long localHandle,
+            String roomName,
+            String sid) {
+        return ConnectCallback.Result.newBuilder()
+                .setRoom(OwnedRoom.newBuilder()
+                        .setHandle(FfiOwnedHandle.newBuilder().setId(roomHandle))
+                        .setInfo(RoomInfo.newBuilder()
+                                .setSid(sid)
+                                .setName(roomName)
+                                .setMetadata("")
+                                .setLossyDcBufferedAmountLowThreshold(0L)
+                                .setReliableDcBufferedAmountLowThreshold(0L)
+                                .setEmptyTimeout(0)
+                                .setDepartureTimeout(0)
+                                .setMaxParticipants(100)
+                                .setCreationTime(0L)
+                                .setNumParticipants(1)
+                                .setNumPublishers(0)
+                                .setActiveRecording(false)
+                                .buildPartial())
+                        .buildPartial())
+                .setLocalParticipant(ownedParticipant(localHandle))
+                .buildPartial();
     }
 
     private static OwnedAudioStream ownedStream(long handleId) {

@@ -22,11 +22,8 @@ import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.MediaStreamQueue;
-import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
+import io.github.kongweiguang.livekit.rtc.internal.runtime.SerialExecutor;
 import io.github.kongweiguang.livekit.rtc.participant.Participant;
-import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
-import io.github.kongweiguang.livekit.rtc.track.LocalTrackPublication;
-import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
 import io.github.kongweiguang.livekit.rtc.track.Track;
 import io.github.kongweiguang.livekit.rtc.track.TrackSource;
 import java.time.Duration;
@@ -34,7 +31,9 @@ import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -70,6 +69,9 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
     private volatile AutoCloseable roomResourceRegistration;
     private final FrameProcessor<AudioFrame> frameProcessor;
     private final boolean autoCloseFrameProcessor;
+    private final AtomicBoolean processorClosed = new AtomicBoolean();
+    private final AtomicBoolean processorContextCleared = new AtomicBoolean();
+    private final SerialExecutor fallbackProcessorLane;
     private volatile AutoCloseable processorContextRegistration;
 
     private AudioStream(
@@ -87,6 +89,8 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
         this.track = track;
         this.frameProcessor = frameProcessor;
         this.autoCloseFrameProcessor = autoCloseFrameProcessor;
+        this.fallbackProcessorLane =
+                (track == null && frameProcessor != null) ? runtime.newSerialExecutor() : null;
         queue.setPushListener(this::notifyFrameListeners);
     }
 
@@ -377,7 +381,14 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
     // Lifecycle
     // ------------------------------------------------------------------
 
-    /** Idempotently unregisters the stream, marks EOS and closes its handle. */
+    /**
+     * Idempotently unregisters the stream, marks EOS and closes its handle.
+     * User {@link FrameProcessor#close()} runs on the ordered processor-context
+     * lane after pending clear hooks. Ordinary callers wait for it to preserve
+     * synchronous try-with-resources behavior, while state/control/runtime-lane
+     * callers return immediately so a processor blocking on room futures cannot
+     * deadlock the lane that is closing the stream.
+     */
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) {
@@ -394,7 +405,69 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
         closeQuietly(roomResourceRegistration);
         handle.close();
         if (frameProcessor != null && autoCloseFrameProcessor) {
-            closeQuietly(frameProcessor);
+            scheduleProcessorClose();
+        }
+    }
+
+    private void scheduleProcessorClose() {
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        Runnable closeTask = () -> {
+            try {
+                if (processorClosed.compareAndSet(false, true)) {
+                    if (track != null) {
+                        clearProcessorContext();
+                    }
+                    closeProcessor();
+                }
+            } finally {
+                done.complete(null);
+            }
+        };
+        if (track != null) {
+            try {
+                AudioInternals.executeTrackProcessorTask(track, closeTask);
+            } catch (Throwable t) {
+                LOGGER.warn("Failed to enqueue processor close on track lane; closing inline", t);
+                closeTask.run();
+            }
+        } else if (fallbackProcessorLane != null) {
+            fallbackProcessorLane.execute(closeTask);
+        } else {
+            runtime.runOnApplicationExecutor(closeTask);
+        }
+        if (!runtime.isOnRuntimeLane() && !runtime.isOnControlThread()) {
+            try {
+                done.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (ExecutionException e) {
+                LOGGER.warn("Processor close task failed", e.getCause());
+            }
+        }
+    }
+
+    private void clearProcessorContext() {
+        FrameProcessor<AudioFrame> processor = frameProcessor;
+        if (processor == null || !processorContextCleared.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            processor.onStreamInfoCleared();
+        } catch (Throwable t) {
+            LOGGER.warn("FrameProcessor onStreamInfoCleared failed", t);
+        }
+        try {
+            processor.onCredentialsCleared();
+        } catch (Throwable t) {
+            LOGGER.warn("FrameProcessor onCredentialsCleared failed", t);
+        }
+    }
+
+    private void closeProcessor() {
+        try {
+            frameProcessor.close();
+        } catch (Throwable t) {
+            LOGGER.warn("FrameProcessor close failed", t);
         }
     }
 
@@ -409,86 +482,50 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
                     new Track.RoomContextListener() {
                         @Override
                         public void onRoomContextChanged(Room room) {
+                            // Processor callbacks use the immutable snapshot hooks below.
+                        }
+
+                        @Override
+                        public void onCredentialsUpdated(String token, String url) {
+                            // Processor callbacks use the immutable snapshot hooks below.
+                        }
+
+                        @Override
+                        public void onProcessorContextUpdated(
+                                Track.ProcessorContextSnapshot snapshot) {
                             FrameProcessor<AudioFrame> processor = frameProcessor;
-                            if (processor == null) {
+                            if (processor == null || processorClosed.get()
+                                    || processorContextCleared.get()) {
                                 return;
-                            }
-                            if (room == null) {
-                                try {
-                                    processor.onStreamInfoCleared();
-                                } catch (Throwable t) {
-                                    LOGGER.warn("FrameProcessor onStreamInfoCleared failed", t);
-                                }
-                                try {
-                                    processor.onCredentialsCleared();
-                                } catch (Throwable t) {
-                                    LOGGER.warn(
-                                            "FrameProcessor onCredentialsCleared failed", t);
-                                }
-                                return;
-                            }
-                            String identity = "";
-                            String publicationSid = "";
-                            String trackSid = attachedTrack.sid();
-                            boolean found = false;
-                            for (RemoteParticipant remote
-                                    : room.remoteParticipants().values()) {
-                                for (RemoteTrackPublication publication
-                                        : remote.trackPublications().values()) {
-                                    if (publication.track() == attachedTrack
-                                            || (trackSid != null && !trackSid.isEmpty()
-                                                    && trackSid.equals(publication.sid()))) {
-                                        identity = remote.identity();
-                                        publicationSid = publication.sid();
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                                if (found) {
-                                    break;
-                                }
-                            }
-                            if (!found) {
-                                try {
-                                    if (room.isConnected()) {
-                                        LocalParticipant local = room.localParticipant();
-                                        for (LocalTrackPublication publication
-                                                : local.trackPublications().values()) {
-                                            if (publication.track() == attachedTrack
-                                                    || (trackSid != null
-                                                            && !trackSid.isEmpty()
-                                                            && trackSid.equals(
-                                                                    publication.sid()))) {
-                                                identity = local.identity();
-                                                publicationSid = publication.sid();
-                                                found = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                } catch (RuntimeException ignored) {
-                                    // Room context is unavailable; fall back to empty ids.
-                                }
                             }
                             try {
                                 processor.onStreamInfoUpdated(
-                                        room.name(), identity, publicationSid);
+                                        snapshot.roomName(),
+                                        snapshot.participantIdentity(),
+                                        snapshot.publicationSid());
                             } catch (Throwable t) {
                                 LOGGER.warn("FrameProcessor onStreamInfoUpdated failed", t);
                             }
                         }
 
                         @Override
-                        public void onCredentialsUpdated(String token, String url) {
+                        public void onProcessorCredentialsUpdated(
+                                Track.ProcessorContextSnapshot snapshot) {
                             FrameProcessor<AudioFrame> processor = frameProcessor;
-                            if (processor == null) {
+                            if (processor == null || processorClosed.get()
+                                    || processorContextCleared.get()) {
                                 return;
                             }
                             try {
-                                processor.onCredentialsUpdated(token, url);
+                                processor.onCredentialsUpdated(snapshot.token(), snapshot.url());
                             } catch (Throwable t) {
                                 LOGGER.warn("FrameProcessor onCredentialsUpdated failed", t);
                             }
+                        }
+
+                        @Override
+                        public void onProcessorContextCleared(long generation) {
+                            clearProcessorContext();
                         }
                     });
             installProcessorContextToken(registration);

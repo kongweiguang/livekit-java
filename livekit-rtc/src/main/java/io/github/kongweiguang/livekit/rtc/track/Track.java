@@ -19,6 +19,8 @@ import io.github.kongweiguang.livekit.rtc.internal.room.StatsProtoMapping;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.SerialExecutor;
 import io.github.kongweiguang.livekit.rtc.internal.video.VideoInternals;
+import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
+import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
@@ -62,6 +64,11 @@ public abstract class Track {
             @Override
             public void unregisterStream(Track track, AutoCloseable stream) {
                 track.audioStreams.remove(stream);
+            }
+
+            @Override
+            public void executeProcessorTask(Track track, Runnable task) {
+                track.executeProcessorTaskInternal(task);
             }
         });
         VideoInternals.registerTrackAccess(new VideoInternals.TrackAccess() {
@@ -157,6 +164,10 @@ public abstract class Track {
     private AutoCloseable roomListenerRegistration;
     private boolean detached;
     private boolean closed;
+    /** Monotonic attachment epoch; incremented on every attach and detach/close. */
+    private long contextGeneration;
+    /** Active attachment epoch carried by processor context snapshots, or 0 when detached. */
+    private long attachedGeneration;
     private final CopyOnWriteArrayList<ContextListenerEntry> contextListeners =
             new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<AutoCloseable> audioStreams =
@@ -208,6 +219,8 @@ public abstract class Track {
     private void attachRoomInternal(Room room) {
         Objects.requireNonNull(room, "room");
         AutoCloseable oldRegistration = null;
+        ProcessorContextSnapshot snapshot;
+        List<ContextListenerEntry> listeners;
         synchronized (roomLock) {
             if (closed) {
                 throw new IllegalStateException("Track is closed");
@@ -235,24 +248,27 @@ public abstract class Track {
 
                     @Override
                     public void onReconnected(Room r) {
-                        notifyRoomContextAsync(r);
-                        notifyCredentialsAsync(r);
+                        notifyReconnectedAsync(r);
                     }
                 };
                 AutoCloseable registration = room.addListener(listener);
                 attachedRoom = new WeakReference<>(room);
                 roomListenerRegistration = registration;
             }
+            long generation = ++contextGeneration;
+            attachedGeneration = generation;
+            snapshot = captureProcessorContextSnapshot(room, generation);
+            listeners = List.copyOf(contextListeners);
         }
         closeQuietly(oldRegistration);
-        notifyRoomContextAsync(room);
-        notifyCredentialsAsync(room);
+        enqueueContextSnapshot(listeners, room, snapshot, true, true);
     }
 
     private void detachRoomInternal(boolean fromClose) {
         AutoCloseable registration;
-        Room old;
         boolean hadRoom;
+        List<ContextListenerEntry> clearListeners = List.of();
+        long clearedGeneration;
         List<AutoCloseable> audioToClose;
         List<AutoCloseable> videoToClose;
         synchronized (roomLock) {
@@ -263,11 +279,16 @@ public abstract class Track {
                 closed = true;
             }
             detached = true;
-            old = attachedRoom.get();
+            Room old = attachedRoom.get();
             hadRoom = old != null;
             attachedRoom = new WeakReference<>(null);
             registration = roomListenerRegistration;
             roomListenerRegistration = null;
+            clearedGeneration = ++contextGeneration;
+            attachedGeneration = 0;
+            if (hadRoom) {
+                clearListeners = List.copyOf(contextListeners);
+            }
             audioToClose = new ArrayList<>(audioStreams);
             audioStreams.clear();
             videoToClose = new ArrayList<>(videoStreams);
@@ -275,7 +296,7 @@ public abstract class Track {
         }
         closeQuietly(registration);
         if (hadRoom) {
-            notifyRoomContextAsync(null);
+            enqueueContextCleared(clearListeners, clearedGeneration);
         }
         closeStreamList(audioToClose, "audio");
         closeStreamList(videoToClose, "video");
@@ -299,17 +320,18 @@ public abstract class Track {
     private AutoCloseable addRoomContextListenerInternal(RoomContextListener listener) {
         Objects.requireNonNull(listener, "listener");
         ContextListenerEntry entry = new ContextListenerEntry(listener);
-        contextListeners.add(entry);
-        Room current = attachedRoomInternal();
-        if (current != null) {
-            contextLane.execute(() -> {
-                try {
-                    listener.onRoomContextChanged(current);
-                } catch (Throwable t) {
-                    LOGGER.warn("Track room-context listener failed on registration", t);
-                }
-                notifyCredentialsTo(current, listener);
-            });
+        Room current;
+        ProcessorContextSnapshot snapshot = null;
+        synchronized (roomLock) {
+            contextListeners.add(entry);
+            current = attachedRoom.get();
+            if (current != null && attachedGeneration != 0) {
+                snapshot = captureProcessorContextSnapshot(current, attachedGeneration);
+            }
+        }
+        if (snapshot != null) {
+            enqueueContextSnapshot(
+                    List.of(entry), current, snapshot, true, true);
         }
         return () -> contextListeners.remove(entry);
     }
@@ -381,80 +403,174 @@ public abstract class Track {
      * Dispatches room-context changes on the track's application serial lane
      * so user {@code FrameProcessor} lifecycle callbacks never execute on the
      * room state lane (which could block state progress if the callback waits
-     * on a room future).
+     * on a room future). All credentials and metadata are snapshotted before
+     * enqueueing; the queued task never reads live room state.
      */
     private void notifyRoomContextAsync(Room room) {
-        List<ContextListenerEntry> snapshot = List.copyOf(contextListeners);
-        if (snapshot.isEmpty()) {
-            return;
-        }
-        contextLane.execute(() -> {
-            for (ContextListenerEntry entry : snapshot) {
-                try {
-                    entry.listener.onRoomContextChanged(room);
-                } catch (Throwable t) {
-                    LOGGER.warn("Track room-context listener failed", t);
-                }
-            }
-        });
+        enqueueRoomEvent(room, true, false);
     }
 
     private void notifyCredentialsAsync(Room room) {
-        List<ContextListenerEntry> snapshot = List.copyOf(contextListeners);
-        if (snapshot.isEmpty()) {
+        enqueueRoomEvent(room, false, true);
+    }
+
+    private void notifyReconnectedAsync(Room room) {
+        enqueueRoomEvent(room, true, true);
+    }
+
+    private void enqueueRoomEvent(Room room, boolean notifyContext, boolean notifyCredentials) {
+        if (room == null) {
+            return;
+        }
+        ProcessorContextSnapshot snapshot;
+        List<ContextListenerEntry> listeners;
+        synchronized (roomLock) {
+            if (attachedGeneration == 0 || attachedRoom.get() != room) {
+                return;
+            }
+            snapshot = captureProcessorContextSnapshot(room, attachedGeneration);
+            listeners = List.copyOf(contextListeners);
+        }
+        enqueueContextSnapshot(listeners, room, snapshot, notifyContext, notifyCredentials);
+    }
+
+    private void enqueueContextSnapshot(
+            List<ContextListenerEntry> listeners,
+            Room room,
+            ProcessorContextSnapshot snapshot,
+            boolean notifyContext,
+            boolean notifyCredentials) {
+        if (listeners.isEmpty() || snapshot == null) {
             return;
         }
         contextLane.execute(() -> {
-            String token = "";
-            String url = "";
-            if (room != null) {
-                try {
-                    RoomStateAccess access = RoomInternals.stateAccess(room);
-                    token = access.token() == null ? "" : access.token();
-                    url = access.url() == null ? "" : access.url();
-                } catch (Throwable t) {
-                    LOGGER.warn("Failed to read room credentials for track context", t);
-                    return;
-                }
+            if (!isCurrentContextGeneration(snapshot.generation())) {
+                return;
             }
-            for (ContextListenerEntry entry : snapshot) {
-                try {
-                    entry.listener.onCredentialsUpdated(token, url);
-                } catch (Throwable t) {
-                    LOGGER.warn("Track room-context listener failed on credentials", t);
+            for (ContextListenerEntry entry : listeners) {
+                if (notifyContext) {
+                    try {
+                        entry.listener.onRoomContextChanged(room);
+                    } catch (Throwable t) {
+                        LOGGER.warn("Track room-context listener failed", t);
+                    }
+                    try {
+                        entry.listener.onProcessorContextUpdated(snapshot);
+                    } catch (Throwable t) {
+                        LOGGER.warn("Track processor-context update listener failed", t);
+                    }
+                }
+                if (notifyCredentials) {
+                    try {
+                        entry.listener.onCredentialsUpdated(snapshot.token(), snapshot.url());
+                    } catch (Throwable t) {
+                        LOGGER.warn("Track room-context listener failed on credentials", t);
+                    }
+                    try {
+                        entry.listener.onProcessorCredentialsUpdated(snapshot);
+                    } catch (Throwable t) {
+                        LOGGER.warn("Track processor credentials listener failed", t);
+                    }
                 }
             }
         });
     }
 
-    private void notifyCredentialsTo(Room room, RoomContextListener single) {
-        String token = "";
-        String url = "";
-        if (room != null) {
-            try {
-                RoomStateAccess access = RoomInternals.stateAccess(room);
-                token = access.token() == null ? "" : access.token();
-                url = access.url() == null ? "" : access.url();
-            } catch (Throwable t) {
-                LOGGER.warn("Failed to read room credentials for track context", t);
-                return;
-            }
-        }
-        if (single != null) {
-            try {
-                single.onCredentialsUpdated(token, url);
-            } catch (Throwable t) {
-                LOGGER.warn("Track room-context listener failed on credentials", t);
-            }
+    private void enqueueContextCleared(
+            List<ContextListenerEntry> listeners, long clearedGeneration) {
+        if (listeners.isEmpty()) {
             return;
         }
-        for (ContextListenerEntry entry : contextListeners) {
-            try {
-                entry.listener.onCredentialsUpdated(token, url);
-            } catch (Throwable t) {
-                LOGGER.warn("Track room-context listener failed on credentials", t);
+        contextLane.execute(() -> {
+            for (ContextListenerEntry entry : listeners) {
+                try {
+                    entry.listener.onRoomContextChanged(null);
+                } catch (Throwable t) {
+                    LOGGER.warn("Track room-context listener failed on clear", t);
+                }
+                try {
+                    entry.listener.onProcessorContextCleared(clearedGeneration);
+                } catch (Throwable t) {
+                    LOGGER.warn("Track processor-context clear listener failed", t);
+                }
             }
+        });
+    }
+
+    private boolean isCurrentContextGeneration(long generation) {
+        synchronized (roomLock) {
+            return attachedGeneration != 0 && attachedGeneration == generation;
         }
+    }
+
+    /**
+     * Captures every processor-visible context field synchronously so delayed
+     * queued callbacks can never observe a later room session's credentials or
+     * metadata after disconnect/reconnect.
+     */
+    private ProcessorContextSnapshot captureProcessorContextSnapshot(
+            Room room, long generation) {
+        String roomName = "";
+        String token = "";
+        String url = "";
+        try {
+            RoomStateAccess access = RoomInternals.stateAccess(room);
+            if (access.roomInfo() != null) {
+                roomName = access.roomInfo().name();
+            }
+            token = access.token() == null ? "" : access.token();
+            url = access.url() == null ? "" : access.url();
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to read room context for track", t);
+        }
+        String identity = "";
+        String publicationSid = "";
+        String trackSid = this.sid;
+        boolean found = false;
+        try {
+            for (RemoteParticipant remote : room.remoteParticipants().values()) {
+                for (RemoteTrackPublication publication
+                        : remote.trackPublications().values()) {
+                    if (publication.track() == this
+                            || (trackSid != null && !trackSid.isEmpty()
+                                    && trackSid.equals(publication.sid()))) {
+                        identity = remote.identity();
+                        publicationSid = publication.sid();
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    break;
+                }
+            }
+            if (!found && room.isConnected()) {
+                LocalParticipant local = room.localParticipant();
+                for (LocalTrackPublication publication
+                        : local.trackPublications().values()) {
+                    if (publication.track() == this
+                            || (trackSid != null && !trackSid.isEmpty()
+                                    && trackSid.equals(publication.sid()))) {
+                        identity = local.identity();
+                        publicationSid = publication.sid();
+                        break;
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Room context may be unavailable while detaching; keep empty ids.
+        }
+        return new ProcessorContextSnapshot(
+                generation,
+                roomName,
+                identity == null ? "" : identity,
+                publicationSid == null ? "" : publicationSid,
+                token,
+                url);
+    }
+
+    void executeProcessorTaskInternal(Runnable task) {
+        contextLane.execute(Objects.requireNonNull(task, "task"));
     }
 
     private static void closeQuietly(AutoCloseable closeable) {
@@ -482,6 +598,33 @@ public abstract class Track {
         void onRoomContextChanged(Room room);
 
         default void onCredentialsUpdated(String token, String url) {
+        }
+
+        default void onProcessorContextUpdated(ProcessorContextSnapshot snapshot) {
+        }
+
+        default void onProcessorCredentialsUpdated(ProcessorContextSnapshot snapshot) {
+        }
+
+        default void onProcessorContextCleared(long generation) {
+        }
+    }
+
+    /** Immutable snapshot delivered to ordered processor-context callbacks. */
+    public record ProcessorContextSnapshot(
+            long generation,
+            String roomName,
+            String participantIdentity,
+            String publicationSid,
+            String token,
+            String url) {
+
+        public ProcessorContextSnapshot {
+            roomName = roomName == null ? "" : roomName;
+            participantIdentity = participantIdentity == null ? "" : participantIdentity;
+            publicationSid = publicationSid == null ? "" : publicationSid;
+            token = token == null ? "" : token;
+            url = url == null ? "" : url;
         }
     }
 

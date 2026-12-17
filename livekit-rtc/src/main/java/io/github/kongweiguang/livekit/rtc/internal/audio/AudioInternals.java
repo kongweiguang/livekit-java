@@ -39,6 +39,8 @@ public final class AudioInternals {
         boolean registerStream(Track track, AutoCloseable stream);
 
         void unregisterStream(Track track, AutoCloseable stream);
+
+        void executeProcessorTask(Track track, Runnable task);
     }
 
     /** Access to a {@link Participant}'s runtime, handle and owning room. */
@@ -95,6 +97,11 @@ public final class AudioInternals {
     public static void unregisterTrackStream(Track track, AutoCloseable stream) {
         requireTrackAccess().unregisterStream(
                 Objects.requireNonNull(track, "track"), Objects.requireNonNull(stream, "stream"));
+    }
+
+    public static void executeTrackProcessorTask(Track track, Runnable task) {
+        requireTrackAccess().executeProcessorTask(
+                Objects.requireNonNull(track, "track"), Objects.requireNonNull(task, "task"));
     }
 
     public static FfiRuntime participantRuntime(Participant participant) {

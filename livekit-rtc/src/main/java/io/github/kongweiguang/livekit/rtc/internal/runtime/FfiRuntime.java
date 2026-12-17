@@ -1450,6 +1450,11 @@ public final class FfiRuntime {
         return depth != null && depth > 0;
     }
 
+    /** True when the current thread is the native FFI control dispatcher thread. */
+    public boolean isOnControlThread() {
+        return dispatcher.isControlThread();
+    }
+
     /**
      * Runs a task on the current thread with runtime shutdown-hook request
      * admission enabled. Used by room shutdown hooks that serialize teardown
