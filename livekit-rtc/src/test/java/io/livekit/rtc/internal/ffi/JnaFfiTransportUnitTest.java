@@ -130,6 +130,11 @@ class JnaFfiTransportUnitTest {
         fake.dropReturnByte = (byte) 0;
         assertThat(transport.dropHandle(43L)).isFalse();
         assertThat(fake.dropCalls).isEqualTo(2);
+
+        // Defense-in-depth: after dispose the transport must not touch native code.
+        transport.dispose();
+        assertThat(transport.dropHandle(44L)).isFalse();
+        assertThat(fake.dropCalls).isEqualTo(2);
     }
 
     @Test

@@ -170,7 +170,7 @@ public final class JnaFfiTransport implements FfiTransport {
 
     @Override
     public boolean dropHandle(long handleId) {
-        if (handleId == INVALID_HANDLE) {
+        if (handleId == INVALID_HANDLE || disposed) {
             return false;
         }
         return library.livekit_ffi_drop_handle(handleId) != 0;
