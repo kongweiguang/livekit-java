@@ -3,6 +3,8 @@
  */
 package io.github.kongweiguang.livekit.rtc;
 
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -420,9 +422,9 @@ class SoakAndReconnectLiveServerIT {
             audioSource = null;
             videoSource.close();
             videoSource = null;
-            localAudioTrack.closeNativeHandle();
+            DomainInternals.closeTrackHandle(localAudioTrack);
             localAudioTrack = null;
-            localVideoTrack.closeNativeHandle();
+            DomainInternals.closeTrackHandle(localVideoTrack);
             localVideoTrack = null;
 
             publisher.disconnect().get(20, TimeUnit.SECONDS);
@@ -464,14 +466,14 @@ class SoakAndReconnectLiveServerIT {
             }
             if (localAudioTrack != null) {
                 try {
-                    localAudioTrack.closeNativeHandle();
+                    DomainInternals.closeTrackHandle(localAudioTrack);
                 } catch (Throwable ignored) {
                     // Best effort cleanup.
                 }
             }
             if (localVideoTrack != null) {
                 try {
-                    localVideoTrack.closeNativeHandle();
+                    DomainInternals.closeTrackHandle(localVideoTrack);
                 } catch (Throwable ignored) {
                     // Best effort cleanup.
                 }

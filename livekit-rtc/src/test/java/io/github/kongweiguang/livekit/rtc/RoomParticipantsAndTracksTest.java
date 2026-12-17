@@ -3,6 +3,8 @@
  */
 package io.github.kongweiguang.livekit.rtc;
 
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -428,7 +430,7 @@ class RoomParticipantsAndTracksTest {
         assertThat(publishedLatch.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(published).containsExactly(publication);
         assertThat(publishedTracks).containsExactly(track);
-        assertThat(track.attachedRoom()).isSameAs(room);
+        assertThat(DomainInternals.trackAttachedRoom(track)).isSameAs(room);
 
         // Duplicate publish event is idempotent.
         fake.emit(roomEvent(LocalTrackPublished.newBuilder()
@@ -501,7 +503,7 @@ class RoomParticipantsAndTracksTest {
         assertThat(trackAtUnpublish).containsExactly(track);
         assertThat(room.localParticipant().trackPublications()).isEmpty();
         assertThat(publication.track()).isNull();
-        assertThat(track.attachedRoom()).isNull();
+        assertThat(DomainInternals.trackAttachedRoom(track)).isNull();
         assertThat(fake.liveHandles).doesNotContain(pubHandle, trackHandle);
 
         fake.emit(unpublishTrackCallback(unpublish.getRequestAsyncId(), null));
@@ -566,7 +568,7 @@ class RoomParticipantsAndTracksTest {
         LocalTrackPublication publication = publishFuture.get(5, TimeUnit.SECONDS);
         assertThat(publishedLatch.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(published).containsExactly(publication);
-        assertThat(track.attachedRoom()).isSameAs(room);
+        assertThat(DomainInternals.trackAttachedRoom(track)).isSameAs(room);
         assertThat(track.sid()).isEqualTo("pub-late");
         fake.emit(roomEvent(LocalTrackPublished.newBuilder()
                 .setTrackSid("pub-late")
@@ -597,7 +599,7 @@ class RoomParticipantsAndTracksTest {
                 .hasMessageContaining("publish denied");
         assertThat(room.localParticipant().trackPublications())
                 .containsOnlyKeys("pub-late");
-        track2.closeNativeHandle();
+        DomainInternals.closeTrackHandle(track2);
         assertThat(fake.liveHandles).doesNotContain(trackHandle2);
     }
 
@@ -978,7 +980,7 @@ class RoomParticipantsAndTracksTest {
         assertThat(audioTrack.sid()).isEqualTo("pub-audio");
         assertThat(audioTrack.kind()).isEqualTo(TrackKind.AUDIO);
         assertThat(audioTrack.streamState()).isEqualTo(StreamState.ACTIVE);
-        assertThat(audioTrack.attachedRoom()).isSameAs(room);
+        assertThat(DomainInternals.trackAttachedRoom(audioTrack)).isSameAs(room);
         assertThat(audioPub.isSubscribed()).isTrue();
         assertThat(audioPub.isEnabled()).isTrue();
         assertThat(subscribedTracks).containsExactly(audioTrack);
@@ -1395,7 +1397,7 @@ class RoomParticipantsAndTracksTest {
                 .buildPartial());
         awaitCondition("cancelled set operation removed",
                 () -> runtime.pendingOperationCount() == 0);
-        track.closeNativeHandle();
+        DomainInternals.closeTrackHandle(track);
     }
 
     @Test
@@ -1413,7 +1415,7 @@ class RoomParticipantsAndTracksTest {
         CountDownLatch attachLatch = new CountDownLatch(1);
         CountDownLatch detachLatch = new CountDownLatch(1);
         CountDownLatch refreshLatch = new CountDownLatch(1);
-        AutoCloseable registration = track.addRoomContextListener(new Track.RoomContextListener() {
+        AutoCloseable registration = DomainInternals.addTrackRoomContextListener(track, new Track.RoomContextListener() {
             @Override
             public void onRoomContextChanged(Room r) {
                 contexts.add(r);
@@ -1434,7 +1436,7 @@ class RoomParticipantsAndTracksTest {
         });
         assertThat(contexts).isEmpty();
 
-        track.attachRoom(room);
+        DomainInternals.attachTrackToRoom(track, room);
         assertThat(attachLatch.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(contexts).containsExactly(room);
         assertThat(credentials).contains("tok@ws://localhost:7880");
@@ -1447,20 +1449,20 @@ class RoomParticipantsAndTracksTest {
         assertThat(credentials).contains("tok-refreshed@ws://localhost:7880");
 
         int contextsBeforeDetach = contexts.size();
-        track.detachRoom();
+        DomainInternals.detachTrackFromRoom(track);
         assertThat(detachLatch.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(contexts).hasSize(contextsBeforeDetach + 1);
         assertThat(contexts.get(contexts.size() - 1)).isNull();
         int afterDetach = contexts.size();
-        track.detachRoom();
+        DomainInternals.detachTrackFromRoom(track);
         barrier();
         assertThat(contexts).hasSize(afterDetach);
 
-        track.attachRoom(room);
-        assertThat(track.attachedRoom()).isSameAs(room);
+        DomainInternals.attachTrackToRoom(track, room);
+        assertThat(DomainInternals.trackAttachedRoom(track)).isSameAs(room);
         registration.close();
-        track.detachRoom();
-        track.closeNativeHandle();
+        DomainInternals.detachTrackFromRoom(track);
+        DomainInternals.closeTrackHandle(track);
     }
 
     @Test
@@ -1591,6 +1593,110 @@ class RoomParticipantsAndTracksTest {
         awaitCondition("all handles closed on EOS", () -> fake.liveHandles.isEmpty());
         assertThat(room.remoteParticipants()).isEmpty();
         assertThat(room.isConnected()).isFalse();
+    }
+
+    @Test
+    void cancelledPublishTrackCompensatesLateSuccessAndReleasesHandles() throws Exception {
+        connectMinimal();
+        long trackHandle = 6301L;
+        long pubHandle = 6302L;
+        fake.trackHandle(trackHandle);
+        LocalAudioTrack track = new LocalAudioTrack(
+                room,
+                new TrackSnapshot("", "cancel-mic", TrackKind.AUDIO, StreamState.ACTIVE, false),
+                trackHandle);
+        CompletableFuture<LocalTrackPublication> publishFuture =
+                room.localParticipant().publishTrack(track);
+        long asyncId = lastRequest(FfiRequest.MessageCase.PUBLISH_TRACK)
+                .getPublishTrack().getRequestAsyncId();
+        assertThat(publishFuture.cancel(true)).isTrue();
+
+        fake.trackHandle(pubHandle);
+        fake.emit(publishTrackCallback(
+                asyncId,
+                ownedTrackPublication(
+                        pubHandle,
+                        "pub-cancelled",
+                        "cancel-mic",
+                        TrackKind.AUDIO,
+                        TrackSource.MICROPHONE,
+                        false,
+                        0,
+                        0,
+                        "audio/opus",
+                        false,
+                        List.of(),
+                        List.of())));
+        awaitCondition("compensating unpublish request",
+                () -> fake.requests.stream().anyMatch(
+                        r -> r.getMessageCase() == FfiRequest.MessageCase.UNPUBLISH_TRACK));
+        awaitCondition("abandoned publish handles released",
+                () -> !fake.liveHandles.contains(trackHandle)
+                        && !fake.liveHandles.contains(pubHandle));
+        UnpublishTrackRequest unpublish = lastRequest(FfiRequest.MessageCase.UNPUBLISH_TRACK)
+                .getUnpublishTrack();
+        assertThat(unpublish.getLocalParticipantHandle()).isEqualTo(LOCAL_HANDLE);
+        assertThat(unpublish.getTrackSid()).isEqualTo("pub-cancelled");
+        assertThat(unpublish.getStopOnUnpublish()).isTrue();
+        assertThat(fake.allDrops).contains(trackHandle, pubHandle);
+        assertThat(room.localParticipant().trackPublications()).isEmpty();
+    }
+
+    @Test
+    void publishTrackCallbackImmediatelyFollowedByRepublishedPreservesOrder() throws Exception {
+        connectMinimal();
+        long trackHandle = 6310L;
+        long pubHandle = 6311L;
+        fake.trackHandle(trackHandle);
+        fake.trackHandle(pubHandle);
+        LocalAudioTrack track = new LocalAudioTrack(
+                room,
+                new TrackSnapshot("", "fifo-mic", TrackKind.AUDIO, StreamState.ACTIVE, false),
+                trackHandle);
+        CompletableFuture<LocalTrackPublication> publishFuture =
+                room.localParticipant().publishTrack(track);
+        long asyncId = lastRequest(FfiRequest.MessageCase.PUBLISH_TRACK)
+                .getPublishTrack().getRequestAsyncId();
+
+        fake.emit(publishTrackCallback(
+                asyncId,
+                ownedTrackPublication(
+                        pubHandle,
+                        "pub-1",
+                        "fifo-mic",
+                        TrackKind.AUDIO,
+                        TrackSource.MICROPHONE,
+                        false,
+                        0,
+                        0,
+                        "audio/opus",
+                        false,
+                        List.of(),
+                        List.of())));
+        fake.emit(roomEvent(LocalTrackRepublished.newBuilder()
+                .setPublicationHandle(pubHandle)
+                .setPreviousSid("pub-1")
+                .setInfo(trackPublicationInfo(
+                        "pub-2",
+                        "fifo-mic-v2",
+                        TrackKind.AUDIO,
+                        TrackSource.MICROPHONE,
+                        false,
+                        0,
+                        0,
+                        "audio/opus",
+                        false,
+                        List.of(),
+                        List.of()))
+                .buildPartial()));
+        LocalTrackPublication publication = publishFuture.get(5, TimeUnit.SECONDS);
+        flushLane();
+        assertThat(publication.sid()).isEqualTo("pub-2");
+        assertThat(publication.track()).isSameAs(track);
+        assertThat(track.sid()).isEqualTo("pub-2");
+        assertThat(room.localParticipant().trackPublications()).containsOnlyKeys("pub-2");
+        assertThat(room.localParticipant().trackPublications().get("pub-2"))
+                .isSameAs(publication);
     }
 
     // ------------------------------------------------------------------

@@ -16,6 +16,8 @@ import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Data track published by the local participant.
@@ -27,11 +29,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class LocalDataTrack implements AutoCloseable {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(LocalDataTrack.class);
+
     private final Room room;
     private final FfiRuntime runtime;
     private final FfiHandle handle;
     private final DataTrackInfo info;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final AutoCloseable roomResourceRegistration;
 
     /** Internal SDK constructor; obtain instances from {@code LocalParticipant}. */
     public LocalDataTrack(Room room, long handleId, DataTrackInfo info) {
@@ -39,6 +44,15 @@ public final class LocalDataTrack implements AutoCloseable {
         this.runtime = RoomInternals.runtime(room);
         this.handle = RoomInternals.adoptHandle(room, handleId);
         this.info = Objects.requireNonNull(info, "info");
+        AutoCloseable registration;
+        try {
+            registration = RoomInternals.stateAccess(room).registerResource(this);
+        } catch (RuntimeException e) {
+            LOGGER.debug("Local data track not registered with room resources: {}",
+                    e.getMessage());
+            registration = null;
+        }
+        this.roomResourceRegistration = registration;
     }
 
     /** Track metadata (SID, name, E2EE flag). */
@@ -128,10 +142,18 @@ public final class LocalDataTrack implements AutoCloseable {
         }
     }
 
-    /** Idempotently releases the native data track handle. */
+    /** Idempotently unregisters from the room and releases the native data track handle. */
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
+            AutoCloseable registration = roomResourceRegistration;
+            if (registration != null) {
+                try {
+                    registration.close();
+                } catch (Throwable t) {
+                    LOGGER.warn("Failed to unregister local data track", t);
+                }
+            }
             handle.close();
         }
     }

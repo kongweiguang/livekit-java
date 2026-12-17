@@ -71,6 +71,10 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.TrackSubscribed;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomEventSink;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomStateAccess;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
+import io.github.kongweiguang.livekit.rtc.e2ee.E2EEManager;
+import io.github.kongweiguang.livekit.rtc.e2ee.E2EEOptions;
+import io.github.kongweiguang.livekit.rtc.e2ee.KeyProvider;
+import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.RuntimeState;
 import java.time.Duration;
@@ -89,6 +93,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
@@ -1081,6 +1086,150 @@ class RoomLifecycleTest {
         assertThat(fake.liveHandles).isEmpty();
         assertThat(fake.disposeCalls).isZero();
         registration.close();
+    }
+
+    @Test
+    void onConnectedCanBlockOnSidJoinWithoutDeadlockingRoomUpdated() throws Exception {
+        CompletableFuture<String> sidFromListener = new CompletableFuture<>();
+        CountDownLatch listenerDone = new CountDownLatch(1);
+        room.addListener(new RoomListener() {
+            @Override
+            public void onConnected(Room r) {
+                try {
+                    sidFromListener.complete(r.sid().get(5, TimeUnit.SECONDS));
+                } catch (Throwable t) {
+                    sidFromListener.completeExceptionally(t);
+                } finally {
+                    listenerDone.countDown();
+                }
+            }
+        });
+        fake.trackHandle(ROOM_HANDLE_A);
+        CompletableFuture<Void> connect = room.connect("ws://localhost:7880", "tok");
+        long asyncId = lastConnectAsyncId();
+        fake.emit(connectResultEvent(
+                asyncId,
+                ROOM_HANDLE_A,
+                roomInfo(null, "no-sid", "m0", 0, 0, 1, 0, 0L, false),
+                nextAuxHandle(),
+                List.of()));
+        connect.get(5, TimeUnit.SECONDS);
+        assertThat(sidFromListener).isNotDone();
+        assertThat(listenerDone.getCount()).isEqualTo(1);
+
+        fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
+                .setRoomUpdated(roomInfo("sid-late", "no-sid", "m0", 0, 0, 1, 0, 0L, false))
+                .buildPartial()));
+        assertThat(sidFromListener.get(5, TimeUnit.SECONDS)).isEqualTo("sid-late");
+        assertThat(listenerDone.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void connectThenRunJoiningDisconnectDoesNotDeadlockApplicationExecutor() throws Exception {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        CountDownLatch joined = new CountDownLatch(1);
+        CompletableFuture<Void> chained = room.connect("ws://localhost:7880", "tok")
+                .thenRun(() -> {
+                    try {
+                        room.disconnect().join();
+                        joined.countDown();
+                    } catch (Throwable t) {
+                        failure.set(t);
+                    }
+                });
+        long asyncId = lastConnectAsyncId();
+        fake.trackHandle(ROOM_HANDLE_A);
+        fake.emit(connectResultEvent(
+                asyncId,
+                ROOM_HANDLE_A,
+                roomInfo("sid-chain", "chain", "m0", 0, 0, 1, 0, 0L, false),
+                nextAuxHandle(),
+                List.of()));
+        awaitCondition("disconnect requested from connect continuation",
+                () -> indexOfRequest(FfiRequest.MessageCase.DISCONNECT) >= 0);
+        long disconnectId = lastRequestOfCase(FfiRequest.MessageCase.DISCONNECT)
+                .getDisconnect().getRequestAsyncId();
+        fake.emit(FfiEvent.newBuilder()
+                .setDisconnect(DisconnectCallback.newBuilder()
+                        .setAsyncId(disconnectId)
+                        .buildPartial())
+                .buildPartial());
+        chained.get(5, TimeUnit.SECONDS);
+        assertThat(joined.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(failure.get()).isNull();
+        awaitCondition("disconnected", () -> !room.isConnected());
+    }
+
+    @Test
+    void roomReuseIsolatesGenerationSidStaleObjectsAndDelayedDisconnect() throws Exception {
+        connectWithBasicInfo(ROOM_HANDLE_A, "sid-session-1");
+        CompletableFuture<String> s1Sid = room.sid();
+        assertThat(s1Sid.get(5, TimeUnit.SECONDS)).isEqualTo("sid-session-1");
+        LocalParticipant staleLocal = room.localParticipant();
+        E2EEManager oldManager = new E2EEManager(room, E2EEOptions.defaults());
+        KeyProvider oldProvider = oldManager.keyProvider();
+        assertThat(oldManager.isEnabled()).isTrue();
+
+        CompletableFuture<Void> oldDisconnect = room.disconnect();
+        long oldDisconnectId = lastRequestOfCase(FfiRequest.MessageCase.DISCONNECT)
+                .getDisconnect().getRequestAsyncId();
+        fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
+                .setDisconnected(Disconnected.newBuilder()
+                        .setReason(io.github.kongweiguang.livekit.rtc.internal.proto.DisconnectReason
+                                .CLIENT_INITIATED)
+                        .buildPartial())
+                .buildPartial()));
+        oldDisconnect.get(5, TimeUnit.SECONDS);
+        awaitCondition("session 1 cleanup",
+                () -> !room.isConnected() && !fake.liveHandles.contains(ROOM_HANDLE_A));
+
+        fake.trackHandle(ROOM_HANDLE_B);
+        long localHandle2 = nextAuxHandle();
+        CompletableFuture<Void> secondConnect = room.connect("ws://localhost:7880", "tok2");
+        long secondAsyncId = lastConnectAsyncId();
+        CompletableFuture<String> s2Sid = room.sid();
+        assertThat(s2Sid).isNotDone();
+        assertThat(s1Sid.get(5, TimeUnit.SECONDS)).isEqualTo("sid-session-1");
+        assertThat(room.name()).isEqualTo("");
+        fake.emit(connectResultEvent(
+                secondAsyncId,
+                ROOM_HANDLE_B,
+                roomInfo("sid-session-2", "session-2", "m0", 0, 0, 1, 0, 0L, false),
+                localHandle2,
+                List.of()));
+        secondConnect.get(5, TimeUnit.SECONDS);
+        assertThat(s2Sid.get(5, TimeUnit.SECONDS)).isEqualTo("sid-session-2");
+        assertThat(room.sid().get(5, TimeUnit.SECONDS)).isEqualTo("sid-session-2");
+
+        assertThatThrownBy(() -> staleLocal.setMetadata("stale"))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> oldProvider.setSharedKey(new byte[] {1, 2, 3}, 0))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(oldManager::isEnabled)
+                .isInstanceOf(IllegalStateException.class);
+
+        CompletableFuture<Void> newDisconnect = room.disconnect();
+        long newDisconnectId = lastRequestOfCase(FfiRequest.MessageCase.DISCONNECT)
+                .getDisconnect().getRequestAsyncId();
+        assertThat(newDisconnectId).isNotEqualTo(oldDisconnectId);
+        fake.emit(FfiEvent.newBuilder()
+                .setDisconnect(DisconnectCallback.newBuilder()
+                        .setAsyncId(oldDisconnectId)
+                        .buildPartial())
+                .buildPartial());
+        fake.emit(roomEvent(ROOM_HANDLE_B, metadataEvent("after-stale-disconnect")));
+        awaitCondition("stale disconnect callback processed on state lane",
+                () -> "after-stale-disconnect".equals(room.metadata()));
+        assertThat(newDisconnect).isNotDone();
+        assertThat(room.isConnected()).isTrue();
+
+        fake.emit(FfiEvent.newBuilder()
+                .setDisconnect(DisconnectCallback.newBuilder()
+                        .setAsyncId(newDisconnectId)
+                        .buildPartial())
+                .buildPartial());
+        newDisconnect.get(5, TimeUnit.SECONDS);
+        awaitCondition("session 2 disconnected", () -> !room.isConnected());
     }
 
     // ------------------------------------------------------------------

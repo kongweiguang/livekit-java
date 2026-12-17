@@ -25,21 +25,29 @@ import java.util.Objects;
  * <p>All operations issue synchronous {@code E2eeRequest} messages tied to the
  * room handle. Key bytes are copied into protobuf requests and returned as
  * fresh arrays; no key material is ever written to logs, exception messages or
- * {@link #toString()}.
+ * {@link #toString()}. Each provider is bound to the session generation that
+ * created it and rejects operations after that session has expired.
  */
 public final class KeyProvider {
 
     private final Room room;
     private final KeyProviderOptions options;
-    private volatile byte[] sifTrailer = new byte[0];
+    private final long sessionGeneration;
 
     /** Internal SDK constructor: obtain instances from {@link E2EEManager#keyProvider()}. */
-    KeyProvider(Room room, KeyProviderOptions options) {
+    KeyProvider(Room room, KeyProviderOptions options, long sessionGeneration) {
         this.room = Objects.requireNonNull(room, "room");
         this.options = Objects.requireNonNull(options, "options");
+        this.sessionGeneration = sessionGeneration;
+    }
+
+    private void requireActiveSession() {
+        RoomInternals.stateMachine(room).requireActiveSession(
+                sessionGeneration, "KeyProvider");
     }
 
     public KeyProviderOptions options() {
+        requireActiveSession();
         return options;
     }
 
@@ -64,7 +72,11 @@ public final class KeyProvider {
         if (!response.hasGetSharedKey()) {
             throw new LiveKitException("E2eeResponse did not include get_shared_key");
         }
-        return response.getGetSharedKey().getKey().toByteArray();
+        var shared = response.getGetSharedKey();
+        if (!shared.hasKey()) {
+            throw new LiveKitException("No shared key found for key index " + keyIndex);
+        }
+        return shared.getKey().toByteArray();
     }
 
     /** Ratchets the shared encryption key and returns the new key bytes. */
@@ -77,7 +89,12 @@ public final class KeyProvider {
         if (!response.hasRatchetSharedKey()) {
             throw new LiveKitException("E2eeResponse did not include ratchet_shared_key");
         }
-        return response.getRatchetSharedKey().getNewKey().toByteArray();
+        var ratcheted = response.getRatchetSharedKey();
+        if (!ratcheted.hasNewKey()) {
+            throw new LiveKitException(
+                    "No ratcheted shared key returned for key index " + keyIndex);
+        }
+        return ratcheted.getNewKey().toByteArray();
     }
 
     /** Sets the participant-specific encryption key for {@code keyIndex}. */
@@ -105,7 +122,12 @@ public final class KeyProvider {
         if (!response.hasGetKey()) {
             throw new LiveKitException("E2eeResponse did not include get_key");
         }
-        return response.getGetKey().getKey().toByteArray();
+        var keyResponse = response.getGetKey();
+        if (!keyResponse.hasKey()) {
+            throw new LiveKitException("No key found for participant " + participantIdentity
+                    + " at key index " + keyIndex);
+        }
+        return keyResponse.getKey().toByteArray();
     }
 
     /** Ratchets the participant-specific key and returns the new key bytes. */
@@ -120,27 +142,16 @@ public final class KeyProvider {
         if (!response.hasRatchetKey()) {
             throw new LiveKitException("E2eeResponse did not include ratchet_key");
         }
-        return response.getRatchetKey().getNewKey().toByteArray();
-    }
-
-    /**
-     * Stores the SIF trailer bytes defensively.
-     *
-     * <p>The locked {@code livekit-ffi} v0.18.0 protocol
-     * ({@code e2ee.proto}) defines no SIF trailer request, so the value is
-     * retained locally for API parity with newer SDKs and is never logged.
-     */
-    public void setSifTrailer(byte[] trailer) {
-        Objects.requireNonNull(trailer, "trailer");
-        this.sifTrailer = trailer.clone();
-    }
-
-    /** Defensive copy of the locally retained SIF trailer. */
-    public byte[] sifTrailer() {
-        return sifTrailer.clone();
+        var ratcheted = response.getRatchetKey();
+        if (!ratcheted.hasNewKey()) {
+            throw new LiveKitException("No ratcheted key returned for participant "
+                    + participantIdentity + " at key index " + keyIndex);
+        }
+        return ratcheted.getNewKey().toByteArray();
     }
 
     private E2eeResponse send(E2eeRequest request) {
+        requireActiveSession();
         long roomHandle = RoomInternals.stateAccess(room).roomHandleId();
         if (roomHandle == 0L) {
             throw new LiveKitException("Room is not connected");

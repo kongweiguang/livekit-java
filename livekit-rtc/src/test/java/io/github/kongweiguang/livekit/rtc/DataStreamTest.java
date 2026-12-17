@@ -44,7 +44,10 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.TextStreamReaderEvent;
 import io.github.kongweiguang.livekit.rtc.internal.proto.TextStreamReaderReadAllCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.TextStreamWriterCloseCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.TextStreamWriterWriteCallback;
+import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
+import io.github.kongweiguang.livekit.rtc.internal.resource.HandleState;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -53,7 +56,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -157,7 +162,9 @@ class DataStreamTest {
 
         CompletableFuture<Void> close = writer.closeAsync("done");
         close.get(5, TimeUnit.SECONDS);
-        assertThat(writer.closeAsync()).isSameAs(close);
+        CompletableFuture<Void> repeatClose = writer.closeAsync();
+        assertThat(repeatClose).isNotSameAs(close);
+        repeatClose.get(5, TimeUnit.SECONDS);
         FfiRequest closeRequest = Phase5TestSupport.lastRequest(
                 fake, FfiRequest.MessageCase.TEXT_STREAM_CLOSE);
         assertThat(closeRequest.getTextStreamClose().getReason()).isEqualTo("done");
@@ -801,9 +808,259 @@ class DataStreamTest {
         assertThat(fake.allDrops).doesNotContain(firstHandle, secondHandle);
     }
 
+    @Test
+    void textWriterSerializationSurvivesCancelledWriteAndQueuedClose() throws Exception {
+        long writerHandle = 3101L;
+        TextStreamWriter writer = openTextWriter(writerHandle, "serial-text");
+
+        CompletableFuture<Void> first = writer.write("one");
+        Phase5TestSupport.awaitCondition("first text write submitted",
+                () -> fake.requestCount(FfiRequest.MessageCase.TEXT_STREAM_WRITE) == 1);
+        CompletableFuture<Void> second = writer.write("two");
+        assertThat(fake.requestCount(FfiRequest.MessageCase.TEXT_STREAM_WRITE)).isEqualTo(1);
+        assertThat(first.cancel(true)).isTrue();
+        CompletableFuture<Void> close = writer.closeAsync("bye");
+        assertThat(close.cancel(true)).isTrue();
+        assertThat(fake.requestCount(FfiRequest.MessageCase.TEXT_STREAM_CLOSE)).isZero();
+
+        long firstAsyncId = Phase5TestSupport.lastRequest(
+                fake, FfiRequest.MessageCase.TEXT_STREAM_WRITE)
+                .getTextStreamWrite().getRequestAsyncId();
+        fake.emit(FfiEvent.newBuilder()
+                .setTextStreamWriterWrite(TextStreamWriterWriteCallback.newBuilder()
+                        .setAsyncId(firstAsyncId)
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("second text write submitted",
+                () -> fake.requestCount(FfiRequest.MessageCase.TEXT_STREAM_WRITE) == 2);
+        long secondAsyncId = Phase5TestSupport.lastRequest(
+                fake, FfiRequest.MessageCase.TEXT_STREAM_WRITE)
+                .getTextStreamWrite().getRequestAsyncId();
+        fake.emit(FfiEvent.newBuilder()
+                .setTextStreamWriterWrite(TextStreamWriterWriteCallback.newBuilder()
+                        .setAsyncId(secondAsyncId)
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("queued text close submitted after cancelled close copy",
+                () -> fake.requestCount(FfiRequest.MessageCase.TEXT_STREAM_CLOSE) == 1);
+        assertThat(second.isCancelled()).isFalse();
+        second.get(5, TimeUnit.SECONDS);
+        assertThat(fake.requests.stream()
+                .filter(r -> r.getMessageCase() == FfiRequest.MessageCase.TEXT_STREAM_WRITE)
+                .map(r -> r.getTextStreamWrite().getText())
+                .toList()).containsExactly("one", "two");
+        FfiRequest closeRequest = Phase5TestSupport.lastRequest(
+                fake, FfiRequest.MessageCase.TEXT_STREAM_CLOSE);
+        assertThat(closeRequest.getTextStreamClose().getReason()).isEqualTo("bye");
+        assertThat(fake.rustTakenHandles).contains(writerHandle);
+        assertThat(fake.allDrops).doesNotContain(writerHandle);
+
+        CompletableFuture<Void> repeat = writer.closeAsync();
+        fake.emit(FfiEvent.newBuilder()
+                .setTextStreamWriterClose(TextStreamWriterCloseCallback.newBuilder()
+                        .setAsyncId(closeRequest.getTextStreamClose().getRequestAsyncId())
+                        .buildPartial())
+                .buildPartial());
+        assertThat(repeat.get(5, TimeUnit.SECONDS)).isNull();
+        assertThat(writer.write("late")).isCompletedExceptionally();
+        writer.close();
+        assertThat(fake.allDrops).doesNotContain(writerHandle);
+    }
+
+    @Test
+    void byteWriterSerializationSurvivesCancelledWriteAndQueuedClose() throws Exception {
+        long writerHandle = 3102L;
+        ByteStreamWriter writer = openByteWriter(writerHandle, "serial-bytes", "blob.bin");
+
+        CompletableFuture<Void> first = writer.write(new byte[] {1});
+        Phase5TestSupport.awaitCondition("first byte write submitted",
+                () -> fake.requestCount(FfiRequest.MessageCase.BYTE_STREAM_WRITE) == 1);
+        CompletableFuture<Void> second = writer.write(new byte[] {2});
+        assertThat(fake.requestCount(FfiRequest.MessageCase.BYTE_STREAM_WRITE)).isEqualTo(1);
+        assertThat(first.cancel(true)).isTrue();
+        CompletableFuture<Void> close = writer.closeAsync("done");
+        assertThat(close.cancel(true)).isTrue();
+        assertThat(fake.requestCount(FfiRequest.MessageCase.BYTE_STREAM_CLOSE)).isZero();
+
+        long firstAsyncId = Phase5TestSupport.lastRequest(
+                fake, FfiRequest.MessageCase.BYTE_STREAM_WRITE)
+                .getByteStreamWrite().getRequestAsyncId();
+        fake.emit(FfiEvent.newBuilder()
+                .setByteStreamWriterWrite(ByteStreamWriterWriteCallback.newBuilder()
+                        .setAsyncId(firstAsyncId)
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("second byte write submitted",
+                () -> fake.requestCount(FfiRequest.MessageCase.BYTE_STREAM_WRITE) == 2);
+        long secondAsyncId = Phase5TestSupport.lastRequest(
+                fake, FfiRequest.MessageCase.BYTE_STREAM_WRITE)
+                .getByteStreamWrite().getRequestAsyncId();
+        fake.emit(FfiEvent.newBuilder()
+                .setByteStreamWriterWrite(ByteStreamWriterWriteCallback.newBuilder()
+                        .setAsyncId(secondAsyncId)
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("queued byte close submitted after cancelled close copy",
+                () -> fake.requestCount(FfiRequest.MessageCase.BYTE_STREAM_CLOSE) == 1);
+        second.get(5, TimeUnit.SECONDS);
+        List<byte[]> chunks = fake.requests.stream()
+                .filter(r -> r.getMessageCase() == FfiRequest.MessageCase.BYTE_STREAM_WRITE)
+                .map(r -> r.getByteStreamWrite().getBytes().toByteArray())
+                .toList();
+        assertThat(chunks).hasSize(2);
+        assertThat(chunks.get(0)).containsExactly(1);
+        assertThat(chunks.get(1)).containsExactly(2);
+        FfiRequest closeRequest = Phase5TestSupport.lastRequest(
+                fake, FfiRequest.MessageCase.BYTE_STREAM_CLOSE);
+        assertThat(closeRequest.getByteStreamClose().getReason()).isEqualTo("done");
+        assertThat(fake.rustTakenHandles).contains(writerHandle);
+        assertThat(fake.allDrops).doesNotContain(writerHandle);
+
+        CompletableFuture<Void> repeat = writer.closeAsync();
+        fake.emit(FfiEvent.newBuilder()
+                .setByteStreamWriterClose(ByteStreamWriterCloseCallback.newBuilder()
+                        .setAsyncId(closeRequest.getByteStreamClose().getRequestAsyncId())
+                        .buildPartial())
+                .buildPartial());
+        assertThat(repeat.get(5, TimeUnit.SECONDS)).isNull();
+        assertThat(writer.write(new byte[] {3})).isCompletedExceptionally();
+        writer.close();
+        assertThat(fake.allDrops).doesNotContain(writerHandle);
+    }
+
+    @Test
+    void writersHoldHandleBorrowAcrossNativeSubmission() throws Exception {
+        long textHandle = 3105L;
+        TextStreamWriter textWriter = openTextWriter(textHandle, "borrow-text");
+        verifyBorrowHeldAcrossSubmission(
+                textWriter,
+                textHandle,
+                FfiRequest.MessageCase.TEXT_STREAM_WRITE,
+                () -> textWriter.write("chunk"),
+                request -> fake.emit(FfiEvent.newBuilder()
+                        .setTextStreamWriterWrite(TextStreamWriterWriteCallback.newBuilder()
+                                .setAsyncId(request.getTextStreamWrite().getRequestAsyncId())
+                                .buildPartial())
+                        .buildPartial()));
+
+        long byteHandle = 3106L;
+        ByteStreamWriter byteWriter = openByteWriter(byteHandle, "borrow-bytes", "borrow.bin");
+        verifyBorrowHeldAcrossSubmission(
+                byteWriter,
+                byteHandle,
+                FfiRequest.MessageCase.BYTE_STREAM_WRITE,
+                () -> byteWriter.write(new byte[] {7}),
+                request -> fake.emit(FfiEvent.newBuilder()
+                        .setByteStreamWriterWrite(ByteStreamWriterWriteCallback.newBuilder()
+                                .setAsyncId(request.getByteStreamWrite().getRequestAsyncId())
+                                .buildPartial())
+                        .buildPartial()));
+    }
+
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    private void verifyBorrowHeldAcrossSubmission(
+            Object writer,
+            long writerHandle,
+            FfiRequest.MessageCase writeCase,
+            Supplier<CompletableFuture<Void>> writeAction,
+            java.util.function.Consumer<FfiRequest> callbackEmitter) throws Exception {
+        Field handleField = writer.getClass().getDeclaredField("handle");
+        handleField.setAccessible(true);
+        FfiHandle handle = (FfiHandle) handleField.get(writer);
+        CountDownLatch hookDone = new CountDownLatch(1);
+        AtomicBoolean stateClosedInHook = new AtomicBoolean();
+        AtomicBoolean closerFinishedInHook = new AtomicBoolean(true);
+        AtomicBoolean closerFinished = new AtomicBoolean();
+        fake.requestHook = request -> {
+            if (request.getMessageCase() != writeCase) {
+                return;
+            }
+            Thread closer = new Thread(() -> {
+                handle.close();
+                closerFinished.set(true);
+            }, "writer-handle-closer");
+            closer.setDaemon(true);
+            closer.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (handle.state() != HandleState.CLOSED && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
+            }
+            long settle = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100);
+            while (!closerFinished.get() && System.nanoTime() < settle) {
+                try {
+                    Thread.sleep(1);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            stateClosedInHook.set(handle.state() == HandleState.CLOSED);
+            closerFinishedInHook.set(closerFinished.get());
+            hookDone.countDown();
+        };
+        CompletableFuture<Void> writeFuture = writeAction.get();
+        assertThat(hookDone.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(stateClosedInHook).isTrue();
+        assertThat(closerFinishedInHook)
+                .as("handle must not be dropped while native submission borrow is held")
+                .isFalse();
+        Phase5TestSupport.awaitCondition("handle closer completes after borrow release",
+                closerFinished::get);
+        assertThat(fake.dropsFor(writerHandle)).isEqualTo(1);
+        fake.requestHook = null;
+        callbackEmitter.accept(Phase5TestSupport.lastRequest(fake, writeCase));
+        assertThat(writeFuture.get(5, TimeUnit.SECONDS)).isNull();
+    }
+
+    private TextStreamWriter openTextWriter(long writerHandle, String topic) throws Exception {
+        fake.requestHook = request -> {
+            if (request.getMessageCase() == FfiRequest.MessageCase.TEXT_STREAM_OPEN) {
+                var open = request.getTextStreamOpen();
+                fake.trackHandle(writerHandle);
+                fake.emit(FfiEvent.newBuilder()
+                        .setTextStreamOpen(TextStreamOpenCallback.newBuilder()
+                                .setAsyncId(open.getRequestAsyncId())
+                                .setWriter(OwnedTextStreamWriter.newBuilder()
+                                        .setHandle(Phase5TestSupport.handle(writerHandle))
+                                        .setInfo(protoTextInfo("text-" + writerHandle, topic,
+                                                "text/plain", null, List.of()))
+                                        .buildPartial())
+                                .buildPartial())
+                        .buildPartial());
+            }
+        };
+        TextStreamWriter writer = room.localParticipant().streamText(topic)
+                .get(5, TimeUnit.SECONDS);
+        fake.requestHook = null;
+        return writer;
+    }
+
+    private ByteStreamWriter openByteWriter(long writerHandle, String topic, String name)
+            throws Exception {
+        fake.requestHook = request -> {
+            if (request.getMessageCase() == FfiRequest.MessageCase.BYTE_STREAM_OPEN) {
+                var open = request.getByteStreamOpen();
+                fake.trackHandle(writerHandle);
+                fake.emit(FfiEvent.newBuilder()
+                        .setByteStreamOpen(ByteStreamOpenCallback.newBuilder()
+                                .setAsyncId(open.getRequestAsyncId())
+                                .setWriter(OwnedByteStreamWriter.newBuilder()
+                                        .setHandle(Phase5TestSupport.handle(writerHandle))
+                                        .setInfo(protoByteInfo("bytes-" + writerHandle, topic,
+                                                "application/octet-stream", null, name))
+                                        .buildPartial())
+                                .buildPartial())
+                        .buildPartial());
+            }
+        };
+        ByteStreamWriter writer = room.localParticipant().streamBytes(name, topic)
+                .get(5, TimeUnit.SECONDS);
+        fake.requestHook = null;
+        return writer;
+    }
 
     private void emitByteOpened(long handle, String topic, String name) {
         fake.trackHandle(handle);

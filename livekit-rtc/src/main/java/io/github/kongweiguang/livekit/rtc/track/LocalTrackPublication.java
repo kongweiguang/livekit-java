@@ -4,6 +4,7 @@
 package io.github.kongweiguang.livekit.rtc.track;
 
 import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -11,6 +12,35 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Publication of a locally published track. */
 public final class LocalTrackPublication extends TrackPublication {
+
+    static {
+        DomainInternals.registerLocalPublicationAccess(
+                new DomainInternals.LocalTrackPublicationAccess() {
+                    @Override
+                    public boolean completeFirstSubscription(
+                            LocalTrackPublication publication) {
+                        return publication.completeFirstSubscriptionInternal();
+                    }
+
+                    @Override
+                    public void failFirstSubscription(
+                            LocalTrackPublication publication, Throwable error) {
+                        publication.failFirstSubscriptionInternal(error);
+                    }
+
+                    @Override
+                    public boolean markPublishEventEmitted(
+                            LocalTrackPublication publication) {
+                        return publication.publishEventEmitted.compareAndSet(false, true);
+                    }
+
+                    @Override
+                    public boolean markSubscriptionEventEmitted(
+                            LocalTrackPublication publication) {
+                        return publication.subscriptionEventEmitted.compareAndSet(false, true);
+                    }
+                });
+    }
 
     private final CompletableFuture<Void> firstSubscription = new CompletableFuture<>();
     private final AtomicBoolean publishEventEmitted = new AtomicBoolean();
@@ -50,23 +80,21 @@ public final class LocalTrackPublication extends TrackPublication {
         return copy;
     }
 
-    /** Internal SDK plumbing: wakes the shared first-subscription wait once. */
-    public boolean completeFirstSubscription() {
-        return firstSubscription.complete(null);
+    private boolean completeFirstSubscriptionInternal() {
+        if (firstSubscription.isDone()) {
+            return false;
+        }
+        // Complete off the room state lane so user continuations attached to
+        // waitForSubscription() can never block room state progress.
+        runtimeInternal().runOnApplicationExecutor(() -> firstSubscription.complete(null));
+        return true;
     }
 
-    /** Internal SDK plumbing: fails the shared wait when the publication is retired. */
-    public void failFirstSubscription(Throwable error) {
-        firstSubscription.completeExceptionally(error);
-    }
-
-    /** Internal SDK plumbing: returns true only for the first publish event. */
-    public boolean markPublishEventEmitted() {
-        return publishEventEmitted.compareAndSet(false, true);
-    }
-
-    /** Internal SDK plumbing: returns true only for the first subscription event. */
-    public boolean markSubscriptionEventEmitted() {
-        return subscriptionEventEmitted.compareAndSet(false, true);
+    private void failFirstSubscriptionInternal(Throwable error) {
+        if (firstSubscription.isDone()) {
+            return;
+        }
+        runtimeInternal().runOnApplicationExecutor(
+                () -> firstSubscription.completeExceptionally(error));
     }
 }

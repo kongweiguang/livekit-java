@@ -4,6 +4,7 @@
 package io.github.kongweiguang.livekit.rtc.data;
 
 import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.internal.data.StreamWriterSerialization;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiEvent;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.TextStreamWriterCloseCallback;
@@ -21,11 +22,11 @@ import org.slf4j.LoggerFactory;
 /**
  * Outgoing incremental text data stream writer.
  *
- * <p>Writes are serialized in call order and each returns its own completion
- * future. {@link #closeAsync()} waits for in-flight writes before sending the
- * native close request, which consumes the owned writer handle via Rust's
- * {@code take_handle()}; the handle is marked consumed atomically before the
- * close request is sent so cleanup can never double-drop it.
+ * <p>Writes are serialized on a private cancellation-independent chain;
+ * callers receive shielded futures so cancelling a write or queued close can
+ * never break ordering or skip native close. Native write submission holds the
+ * writer handle borrow across request submission, and close consumes the owned
+ * handle transactionally via Wave 1's {@code sendConsumingAsyncRequest}.
  */
 public final class TextStreamWriter implements AutoCloseable {
 
@@ -33,12 +34,8 @@ public final class TextStreamWriter implements AutoCloseable {
 
     private final FfiRuntime runtime;
     private final FfiHandle handle;
+    private final StreamWriterSerialization serial;
     private volatile TextStreamInfo info;
-    private final Object writeLock = new Object();
-    private CompletableFuture<Void> tail = CompletableFuture.completedFuture(null);
-    private CompletableFuture<Void> closeFuture;
-    private boolean closing;
-    private boolean closed;
     private volatile AutoCloseable roomResourceRegistration;
 
     /**
@@ -53,6 +50,7 @@ public final class TextStreamWriter implements AutoCloseable {
         }
         this.runtime = RoomInternals.runtime(room);
         this.handle = runtime.adoptHandle(handleId);
+        this.serial = new StreamWriterSerialization(runtime);
         try {
             this.roomResourceRegistration = RoomInternals.stateAccess(room)
                     .registerResource(this::onRoomClosed);
@@ -68,50 +66,23 @@ public final class TextStreamWriter implements AutoCloseable {
     }
 
     /**
-     * Queues one text chunk write. The returned future completes when the
-     * native write callback acknowledges this chunk.
+     * Queues one text chunk write. The returned future is a shielded copy of
+     * this write's completion and can be cancelled without interrupting the
+     * serialization chain.
      */
     public CompletableFuture<Void> write(String chunk) {
         Objects.requireNonNull(chunk, "chunk");
-        CompletableFuture<Void> result;
-        synchronized (writeLock) {
-            if (closing || closed) {
-                return CompletableFuture.failedFuture(
-                        new StreamException("Cannot write after stream is closed"));
-            }
-            CompletableFuture<Void> previous = tail;
-            result = previous.handle((ignored, error) -> null)
-                    .thenCompose(ignored -> sendWrite(chunk));
-            tail = result.handle((ignored, error) -> null);
-        }
-        return result;
+        return serial.write(() -> sendWrite(chunk));
     }
 
-    /** Closes the stream with no reason. Idempotent: repeat calls share the close future. */
+    /** Closes the stream with no reason. Idempotent: repeat calls share close state. */
     public CompletableFuture<Void> closeAsync() {
         return closeAsync("");
     }
 
     /** Closes the stream with an optional reason sent in the trailer. */
     public CompletableFuture<Void> closeAsync(String reason) {
-        String effectiveReason = reason == null ? "" : reason;
-        synchronized (writeLock) {
-            if (closeFuture != null) {
-                return closeFuture;
-            }
-            if (closed) {
-                closeFuture = CompletableFuture.failedFuture(
-                        new StreamException("Stream is closed"));
-                return closeFuture;
-            }
-            closing = true;
-            CompletableFuture<Void> previous = tail;
-            CompletableFuture<Void> result = previous.handle((ignored, error) -> null)
-                    .thenCompose(ignored -> sendClose(effectiveReason));
-            tail = result.handle((ignored, error) -> null);
-            closeFuture = result;
-            return result;
-        }
+        return serial.closeAsync(reason, this::sendClose);
     }
 
     /**
@@ -133,15 +104,8 @@ public final class TextStreamWriter implements AutoCloseable {
     }
 
     private CompletableFuture<Void> sendWrite(String chunk) {
-        long handleId;
         try {
-            handleId = handle.withBorrow(id -> id);
-        } catch (IllegalStateException e) {
-            return CompletableFuture.failedFuture(
-                    new StreamException("Text stream handle is closed", e));
-        }
-        try {
-            return runtime.sendAsyncRequest(
+            return handle.withBorrow(handleId -> runtime.sendAsyncRequest(
                     asyncId -> FfiRequest.newBuilder()
                             .setTextStreamWrite(TextStreamWriterWriteRequest.newBuilder()
                                     .setWriterHandle(handleId)
@@ -159,7 +123,10 @@ public final class TextStreamWriter implements AutoCloseable {
                         }
                         return null;
                     },
-                    event -> { });
+                    event -> { }));
+        } catch (IllegalStateException e) {
+            return CompletableFuture.failedFuture(
+                    new StreamException("Text stream handle is closed", e));
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(
                     new StreamException("Failed to write text stream chunk", t));
@@ -213,12 +180,7 @@ public final class TextStreamWriter implements AutoCloseable {
     }
 
     private void onRoomClosed() {
-        synchronized (writeLock) {
-            if (closed) {
-                return;
-            }
-            closed = true;
-        }
+        serial.markClosed();
         // Drops only when still OWNED: a close request that already consumed
         // the handle leaves close() as the atomically winning terminal state.
         handle.close();

@@ -5,8 +5,6 @@ package io.github.kongweiguang.livekit.rtc;
 
 import io.github.kongweiguang.livekit.rtc.e2ee.E2EEOptions;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Objects;
 
 /**
@@ -17,9 +15,8 @@ import java.util.Objects;
  * single peer connection, data stream limits) left unset.
  *
  * <p>This is intentionally a final value class with a fluent builder rather
- * than a record: later phases can add option groups (such as E2EE) through
- * {@link Builder#addExtension(RoomOptionsExtension)} and new builder methods
- * without breaking existing source or binary compatibility.
+ * than a record so new typed option groups can be added without breaking
+ * existing source or binary compatibility.
  */
 public final class RoomOptions {
 
@@ -32,7 +29,6 @@ public final class RoomOptions {
     private final Boolean singlePeerConnection;
     private final DataStreamOptions dataStreamOptions;
     private final E2EEOptions encryption;
-    private final List<RoomOptionsExtension> extensions;
 
     private RoomOptions(Builder builder) {
         this.autoSubscribe = builder.autoSubscribe;
@@ -42,7 +38,6 @@ public final class RoomOptions {
         this.singlePeerConnection = builder.singlePeerConnection;
         this.dataStreamOptions = builder.dataStreamOptions;
         this.encryption = builder.encryption;
-        this.extensions = List.copyOf(builder.extensions);
     }
 
     /** Returns the immutable default options instance. */
@@ -83,11 +78,6 @@ public final class RoomOptions {
         return encryption;
     }
 
-    /** Optional opaque option extensions added by later SDK phases. */
-    public List<RoomOptionsExtension> extensions() {
-        return extensions;
-    }
-
     @Override
     public boolean equals(Object other) {
         if (this == other) {
@@ -102,8 +92,7 @@ public final class RoomOptions {
                 && Objects.equals(connectTimeout, that.connectTimeout)
                 && Objects.equals(singlePeerConnection, that.singlePeerConnection)
                 && Objects.equals(dataStreamOptions, that.dataStreamOptions)
-                && Objects.equals(encryption, that.encryption)
-                && Objects.equals(extensions, that.extensions);
+                && Objects.equals(encryption, that.encryption);
     }
 
     @Override
@@ -115,8 +104,7 @@ public final class RoomOptions {
                 connectTimeout,
                 singlePeerConnection,
                 dataStreamOptions,
-                encryption,
-                extensions);
+                encryption);
     }
 
     @Override
@@ -128,7 +116,6 @@ public final class RoomOptions {
                 + ", singlePeerConnection=" + singlePeerConnection
                 + ", dataStreamOptions=" + dataStreamOptions
                 + ", encryption=" + encryption
-                + ", extensions=" + extensions
                 + '}';
     }
 
@@ -142,7 +129,6 @@ public final class RoomOptions {
         private Boolean singlePeerConnection;
         private DataStreamOptions dataStreamOptions;
         private E2EEOptions encryption;
-        private final List<RoomOptionsExtension> extensions = new ArrayList<>();
 
         private Builder() {
         }
@@ -196,16 +182,6 @@ public final class RoomOptions {
         /** Configures end-to-end encryption for the room connection. */
         public Builder encryption(E2EEOptions encryption) {
             this.encryption = encryption;
-            return this;
-        }
-
-        /** Adds an opaque future option extension (E2EE in Phase 5B). */
-        public Builder addExtension(RoomOptionsExtension extension) {
-            Objects.requireNonNull(extension, "extension");
-            this.extensions.add(extension);
-            if (extension instanceof E2EEOptions e2ee && this.encryption == null) {
-                this.encryption = e2ee;
-            }
             return this;
         }
 

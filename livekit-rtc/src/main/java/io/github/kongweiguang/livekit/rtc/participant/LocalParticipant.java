@@ -22,6 +22,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.PerformRpcCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PerformRpcRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.RegisterRpcMethodRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.UnregisterRpcMethodRequest;
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import io.github.kongweiguang.livekit.rtc.rpc.RpcCallInfo;
@@ -49,14 +50,54 @@ import java.util.function.Function;
  * The participant representing the local client in a room.
  *
  * <p>Publishing, data, metadata and subscription-permission operations submit
- * native requests through the room session and complete on the room's serial
- * lane, keeping local publication state consistent with inbound room events.
+ * native requests through the room session and complete off the room state
+ * lane. Each local participant is bound to the session generation that
+ * installed it; stale instances reject operations after a room reconnect
+ * instead of mutating the newer session.
  */
 public final class LocalParticipant extends Participant {
 
     private static final Duration DEFAULT_RPC_RESPONSE_TIMEOUT = Duration.ofSeconds(15);
 
+    static {
+        DomainInternals.registerLocalParticipantAccess(new DomainInternals.LocalParticipantAccess() {
+            @Override
+            public long sessionGeneration(LocalParticipant participant) {
+                return participant.sessionGeneration;
+            }
+
+            @Override
+            public <T> T withNativeHandle(LocalParticipant participant, java.util.function.LongFunction<T> action) {
+                return participant.borrowHandle(action);
+            }
+
+            @Override
+            public RpcHandler findRpcHandler(LocalParticipant participant, String methodName) {
+                return participant.findRpcHandlerInternal(methodName);
+            }
+
+            @Override
+            public void putPublication(
+                    LocalParticipant participant, LocalTrackPublication publication) {
+                participant.putPublicationInternal(publication);
+            }
+
+            @Override
+            public LocalTrackPublication removePublication(
+                    LocalParticipant participant, String sid) {
+                return participant.removePublicationInternal(sid);
+            }
+
+            @Override
+            public LocalTrackPublication getPublication(
+                    LocalParticipant participant, String sid) {
+                return participant.getPublicationInternal(sid);
+            }
+        });
+    }
+
     private final Room room;
+    private final long sessionGeneration;
     private final Object publicationLock = new Object();
     private final Map<String, LocalTrackPublication> publications = new LinkedHashMap<>();
     private volatile Map<String, LocalTrackPublication> publicationsView = Map.of();
@@ -68,6 +109,12 @@ public final class LocalParticipant extends Participant {
     public LocalParticipant(Room room, ParticipantSnapshot snapshot, long handleId) {
         super(room, snapshot, handleId);
         this.room = Objects.requireNonNull(room, "room");
+        this.sessionGeneration = RoomInternals.stateAccess(room).generation();
+    }
+
+    private void requireActiveSession() {
+        RoomInternals.stateMachine(room).requireActiveSession(
+                sessionGeneration, "Local participant");
     }
 
     @Override
@@ -76,53 +123,63 @@ public final class LocalParticipant extends Participant {
     }
 
     public CompletableFuture<LocalTrackPublication> publishTrack(LocalTrack track) {
+        requireActiveSession();
         return publishTrack(track, TrackPublishOptions.defaults());
     }
 
     public CompletableFuture<LocalTrackPublication> publishTrack(
             LocalTrack track, TrackPublishOptions options) {
+        requireActiveSession();
         Objects.requireNonNull(track, "track");
         Objects.requireNonNull(options, "options");
         return RoomInternals.domain(room).publishTrack(track, options);
     }
 
     public CompletableFuture<Void> unpublishTrack(String trackSid) {
+        requireActiveSession();
         Objects.requireNonNull(trackSid, "trackSid");
         return RoomInternals.domain(room).unpublishTrack(trackSid);
     }
 
     /** Publishes a new local data track with the given stable name. */
     public CompletableFuture<LocalDataTrack> publishDataTrack(String name) {
+        requireActiveSession();
         Objects.requireNonNull(name, "name");
         return RoomInternals.domain(room).publishDataTrack(name);
     }
 
     public CompletableFuture<Void> publishData(byte[] payload) {
+        requireActiveSession();
         return publishData(payload, DataPublishOptions.defaults());
     }
 
     public CompletableFuture<Void> publishData(byte[] payload, DataPublishOptions options) {
+        requireActiveSession();
         Objects.requireNonNull(payload, "payload");
         return RoomInternals.domain(room).publishData(payload, options);
     }
 
     public CompletableFuture<Void> setMetadata(String metadata) {
+        requireActiveSession();
         Objects.requireNonNull(metadata, "metadata");
         return RoomInternals.domain(room).setMetadata(metadata);
     }
 
     public CompletableFuture<Void> setName(String name) {
+        requireActiveSession();
         Objects.requireNonNull(name, "name");
         return RoomInternals.domain(room).setName(name);
     }
 
     public CompletableFuture<Void> setAttributes(Map<String, String> attributes) {
+        requireActiveSession();
         Objects.requireNonNull(attributes, "attributes");
         return RoomInternals.domain(room).setAttributes(attributes);
     }
 
     public CompletableFuture<Void> setTrackSubscriptionPermissions(
             boolean allowAllParticipants, List<ParticipantTrackPermission> permissions) {
+        requireActiveSession();
         List<ParticipantTrackPermission> effective =
                 permissions == null ? List.of() : List.copyOf(permissions);
         return RoomInternals.domain(room)
@@ -134,6 +191,7 @@ public final class LocalParticipant extends Participant {
     // ------------------------------------------------------------------
 
     public CompletableFuture<TextStreamInfo> sendText(String text, String topic) {
+        requireActiveSession();
         return RoomInternals.domain(room).dataStreams()
                 .sendText(text, topic, SendTextOptions.defaults());
     }
@@ -144,45 +202,54 @@ public final class LocalParticipant extends Participant {
 
     public CompletableFuture<TextStreamInfo> sendText(
             String text, String topic, SendTextOptions options) {
+        requireActiveSession();
         return RoomInternals.domain(room).dataStreams().sendText(text, topic, options);
     }
 
     public CompletableFuture<TextStreamWriter> streamText(String topic) {
+        requireActiveSession();
         return RoomInternals.domain(room).dataStreams()
                 .streamText(topic, StreamTextOptions.defaults());
     }
 
     public CompletableFuture<TextStreamWriter> streamText(
             String topic, StreamTextOptions options) {
+        requireActiveSession();
         return RoomInternals.domain(room).dataStreams().streamText(topic, options);
     }
 
     public CompletableFuture<ByteStreamInfo> sendFile(Path filePath, String topic) {
+        requireActiveSession();
         return RoomInternals.domain(room).dataStreams()
                 .sendFile(filePath, topic, SendFileOptions.defaults());
     }
 
     public CompletableFuture<ByteStreamInfo> sendFile(
             Path filePath, String topic, SendFileOptions options) {
+        requireActiveSession();
         return RoomInternals.domain(room).dataStreams().sendFile(filePath, topic, options);
     }
 
     public CompletableFuture<ByteStreamWriter> streamBytes(String name, String topic) {
+        requireActiveSession();
         return RoomInternals.domain(room).dataStreams()
                 .streamBytes(name, topic, StreamBytesOptions.defaults());
     }
 
     public CompletableFuture<ByteStreamWriter> streamBytes(
             String name, String topic, StreamBytesOptions options) {
+        requireActiveSession();
         return RoomInternals.domain(room).dataStreams().streamBytes(name, topic, options);
     }
 
     public CompletableFuture<Void> publishTranscription(Transcription transcription) {
+        requireActiveSession();
         Objects.requireNonNull(transcription, "transcription");
         return RoomInternals.domain(room).dataStreams().publishTranscription(transcription);
     }
 
     public CompletableFuture<Void> publishDtmf(int code, String digit) {
+        requireActiveSession();
         return RoomInternals.domain(room).dataStreams().publishDtmf(code, digit);
     }
 
@@ -201,6 +268,7 @@ public final class LocalParticipant extends Participant {
             String method,
             String payload,
             Duration responseTimeout) {
+        requireActiveSession();
         Objects.requireNonNull(destinationIdentity, "destinationIdentity");
         Objects.requireNonNull(method, "method");
         Objects.requireNonNull(payload, "payload");
@@ -240,7 +308,7 @@ public final class LocalParticipant extends Participant {
         FfiRuntime runtime = RoomInternals.runtime(room);
         Duration timeout = call.responseTimeout();
         try {
-            return withNativeHandle(localHandle -> runtime.sendAsyncRequest(
+            return borrowHandle(localHandle -> runtime.sendAsyncRequest(
                     asyncId -> {
                         PerformRpcRequest.Builder builder = PerformRpcRequest.newBuilder()
                                 .setLocalParticipantHandle(localHandle)
@@ -278,12 +346,13 @@ public final class LocalParticipant extends Participant {
     }
 
     public void registerRpcMethod(String methodName, RpcHandler handler) {
+        requireActiveSession();
         Objects.requireNonNull(methodName, "methodName");
         Objects.requireNonNull(handler, "handler");
         rpcHandlers.put(methodName, handler);
         try {
             FfiRuntime runtime = RoomInternals.runtime(room);
-            withNativeHandle(localHandle -> runtime.sendRequest(FfiRequest.newBuilder()
+            borrowHandle(localHandle -> runtime.sendRequest(FfiRequest.newBuilder()
                     .setRegisterRpcMethod(RegisterRpcMethodRequest.newBuilder()
                             .setLocalParticipantHandle(localHandle)
                             .setMethod(methodName)
@@ -297,6 +366,7 @@ public final class LocalParticipant extends Participant {
 
     public void registerRpcMethodSync(
             String methodName, Function<RpcInvocationData, String> handler) {
+        requireActiveSession();
         Objects.requireNonNull(handler, "handler");
         registerRpcMethod(methodName, data -> {
             try {
@@ -308,11 +378,12 @@ public final class LocalParticipant extends Participant {
     }
 
     public void unregisterRpcMethod(String methodName) {
+        requireActiveSession();
         Objects.requireNonNull(methodName, "methodName");
         rpcHandlers.remove(methodName);
         try {
             FfiRuntime runtime = RoomInternals.runtime(room);
-            withNativeHandle(localHandle -> runtime.sendRequest(FfiRequest.newBuilder()
+            borrowHandle(localHandle -> runtime.sendRequest(FfiRequest.newBuilder()
                     .setUnregisterRpcMethod(UnregisterRpcMethodRequest.newBuilder()
                             .setLocalParticipantHandle(localHandle)
                             .setMethod(methodName)
@@ -347,13 +418,11 @@ public final class LocalParticipant extends Participant {
         }
     }
 
-    /** Internal SDK plumbing: looks up a registered incoming RPC handler. */
-    public RpcHandler findRpcHandler(String methodName) {
+    private RpcHandler findRpcHandlerInternal(String methodName) {
         return methodName == null ? null : rpcHandlers.get(methodName);
     }
 
-    /** Internal SDK plumbing: adds a publication to the local map. */
-    public void putPublication(LocalTrackPublication publication) {
+    private void putPublicationInternal(LocalTrackPublication publication) {
         Objects.requireNonNull(publication, "publication");
         synchronized (publicationLock) {
             publications.put(publication.sid(), publication);
@@ -361,8 +430,7 @@ public final class LocalParticipant extends Participant {
         }
     }
 
-    /** Internal SDK plumbing: removes a publication by SID. */
-    public LocalTrackPublication removePublication(String sid) {
+    private LocalTrackPublication removePublicationInternal(String sid) {
         synchronized (publicationLock) {
             LocalTrackPublication removed = publications.remove(sid);
             if (removed != null) {
@@ -372,8 +440,7 @@ public final class LocalParticipant extends Participant {
         }
     }
 
-    /** Internal SDK plumbing: looks up a publication by SID on the room lane. */
-    public LocalTrackPublication getPublication(String sid) {
+    private LocalTrackPublication getPublicationInternal(String sid) {
         synchronized (publicationLock) {
             return publications.get(sid);
         }

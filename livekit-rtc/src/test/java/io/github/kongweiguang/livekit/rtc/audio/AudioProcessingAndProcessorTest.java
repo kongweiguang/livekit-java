@@ -3,6 +3,8 @@
  */
 package io.github.kongweiguang.livekit.rtc.audio;
 
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -299,7 +301,7 @@ class AudioProcessingAndProcessorTest {
                 room,
                 new TrackSnapshot("track-sid-1", "mic", TrackKind.AUDIO, StreamState.ACTIVE, false),
                 trackHandle);
-        track.attachRoom(room);
+        DomainInternals.attachTrackToRoom(track, room);
 
         RecordingProcessor processor = new RecordingProcessor();
         AudioStream stream = AudioStream.fromTrack(
@@ -366,7 +368,7 @@ class AudioProcessingAndProcessorTest {
         assertThat(processor.credentialsUpdates)
                 .contains(List.of("token-2", "ws://example"));
 
-        track.detachRoom();
+        DomainInternals.detachTrackFromRoom(track);
         awaitCondition("processor metadata cleared",
                 () -> processor.streamInfoCleared >= 1 && processor.credentialsCleared >= 1);
         assertThat(stream.isEnded()).isTrue();
@@ -382,7 +384,7 @@ class AudioProcessingAndProcessorTest {
                         .build());
         participantStream.close();
         assertThat(participantProcessor.closed).isTrue();
-        track.closeNativeHandle();
+        DomainInternals.closeTrackHandle(track);
     }
 
     private static OwnedAudioStream ownedStream(long handleId) {

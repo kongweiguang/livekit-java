@@ -13,6 +13,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.RtcStats;
 import io.github.kongweiguang.livekit.rtc.internal.proto.RtcStatsData;
 import io.github.kongweiguang.livekit.rtc.stats.RtcStatsReport;
 import io.github.kongweiguang.livekit.rtc.stats.RtcStatsType;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -96,6 +97,8 @@ public final class StatsProtoMapping {
             case LOCAL_CANDIDATE -> RtcStatsType.LOCAL_CANDIDATE;
             case REMOTE_CANDIDATE -> RtcStatsType.REMOTE_CANDIDATE;
             case CERTIFICATE -> RtcStatsType.CERTIFICATE;
+            case STREAM -> RtcStatsType.STREAM;
+            case TRACK -> RtcStatsType.TRACK;
             default -> RtcStatsType.UNKNOWN;
         };
     }
@@ -153,22 +156,22 @@ public final class StatsProtoMapping {
     }
 
     private static Object convertMapField(FieldDescriptor field, Object value) {
+        Descriptor entryDescriptor = field.getMessageType();
+        FieldDescriptor keyField = entryDescriptor.findFieldByName("key");
+        FieldDescriptor valueField = entryDescriptor.findFieldByName("value");
         Map<Object, Object> converted = new LinkedHashMap<>();
         if (value instanceof Map<?, ?> map) {
             for (Map.Entry<?, ?> entry : map.entrySet()) {
                 converted.put(
                         keyToString(entry.getKey()),
-                        convertMapScalar(entry.getValue()));
+                        convertMapScalar(valueField, entry.getValue()));
             }
         } else if (value instanceof List<?> entries) {
-            Descriptor entryDescriptor = field.getMessageType();
-            FieldDescriptor keyField = entryDescriptor.findFieldByName("key");
-            FieldDescriptor valueField = entryDescriptor.findFieldByName("value");
             for (Object item : entries) {
                 if (item instanceof Message entryMessage && keyField != null && valueField != null) {
                     Object key = entryMessage.getField(keyField);
                     Object mapValue = entryMessage.getField(valueField);
-                    converted.put(keyToString(key), convertMapScalar(mapValue));
+                    converted.put(keyToString(key), convertMapScalar(valueField, mapValue));
                 }
             }
         }
@@ -182,7 +185,7 @@ public final class StatsProtoMapping {
         return String.valueOf(key);
     }
 
-    private static Object convertMapScalar(Object value) {
+    private static Object convertMapScalar(FieldDescriptor valueField, Object value) {
         if (value instanceof Message message) {
             return convertMessage(message);
         }
@@ -191,6 +194,9 @@ public final class StatsProtoMapping {
         }
         if (value instanceof ByteString bytes) {
             return bytes.toByteArray();
+        }
+        if (valueField != null) {
+            return normalizeScalar(valueField, value);
         }
         return value;
     }
@@ -204,6 +210,30 @@ public final class StatsProtoMapping {
         }
         if (value instanceof ByteString bytes) {
             return bytes.toByteArray();
+        }
+        return normalizeScalar(field, value);
+    }
+
+    /**
+     * Normalizes protobuf unsigned scalars using the field descriptor so
+     * uint32/fixed32 never surface as negative signed ints and high-bit
+     * uint64/fixed64 values become non-negative BigInteger instead of
+     * negative signed longs. Smaller unsigned values stay ergonomic Numbers.
+     */
+    private static Object normalizeScalar(FieldDescriptor field, Object value) {
+        if (value instanceof Integer intValue) {
+            return switch (field.getType()) {
+                case UINT32, FIXED32 -> Integer.toUnsignedLong(intValue);
+                default -> value;
+            };
+        }
+        if (value instanceof Long longValue) {
+            return switch (field.getType()) {
+                case UINT64, FIXED64 -> longValue >= 0L
+                        ? longValue
+                        : new BigInteger(Long.toUnsignedString(longValue));
+                default -> value;
+            };
         }
         return value;
     }

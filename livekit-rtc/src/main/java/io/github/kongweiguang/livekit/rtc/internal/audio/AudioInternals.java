@@ -36,7 +36,7 @@ public final class AudioInternals {
 
         <T> T withNativeHandle(Track track, LongFunction<T> action);
 
-        void registerStream(Track track, AutoCloseable stream);
+        boolean registerStream(Track track, AutoCloseable stream);
 
         void unregisterStream(Track track, AutoCloseable stream);
     }
@@ -87,8 +87,8 @@ public final class AudioInternals {
         return requireTrackAccess().withNativeHandle(track, action);
     }
 
-    public static void registerTrackStream(Track track, AutoCloseable stream) {
-        requireTrackAccess().registerStream(
+    public static boolean registerTrackStream(Track track, AutoCloseable stream) {
+        return requireTrackAccess().registerStream(
                 Objects.requireNonNull(track, "track"), Objects.requireNonNull(stream, "stream"));
     }
 

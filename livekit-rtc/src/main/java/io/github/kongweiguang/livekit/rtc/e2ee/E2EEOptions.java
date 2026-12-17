@@ -3,7 +3,6 @@
  */
 package io.github.kongweiguang.livekit.rtc.e2ee;
 
-import io.github.kongweiguang.livekit.rtc.RoomOptionsExtension;
 import java.util.Objects;
 
 /**
@@ -13,7 +12,7 @@ import java.util.Objects;
  * {@link KeyProviderOptions}. The nested key provider options never expose
  * key material through {@link #toString()}.
  */
-public final class E2EEOptions implements RoomOptionsExtension {
+public final class E2EEOptions {
 
     private static final E2EEOptions DEFAULTS =
             new E2EEOptions(EncryptionType.GCM, KeyProviderOptions.defaults());

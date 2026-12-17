@@ -3,6 +3,8 @@
  */
 package io.github.kongweiguang.livekit.rtc;
 
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -17,6 +19,9 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.GetStatsCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.GetStatsRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.IceCandidateStats;
 import io.github.kongweiguang.livekit.rtc.internal.proto.IceCandidateType;
+import io.github.kongweiguang.livekit.rtc.internal.proto.InboundRtpStreamStats;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ReceivedRtpStreamStats;
+import io.github.kongweiguang.livekit.rtc.internal.proto.RtpStreamStats;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PeerConnectionStats;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PrepareConnectionCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PrepareConnectionRequest;
@@ -30,6 +35,7 @@ import io.github.kongweiguang.livekit.rtc.track.LocalAudioTrack;
 import io.github.kongweiguang.livekit.rtc.track.StreamState;
 import io.github.kongweiguang.livekit.rtc.track.TrackKind;
 import io.github.kongweiguang.livekit.rtc.track.TrackSnapshot;
+import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -171,12 +177,12 @@ class RtcStatsTest {
         Map<String, Object> codecValues =
                 (Map<String, Object>) codecStats.values().get("codec");
         assertThat(codecValues)
-                .containsEntry("payload_type", 111)
+                .containsEntry("payload_type", 111L)
                 .containsEntry("mime_type", "audio/opus")
-                .containsEntry("clock_rate", 48_000)
-                .containsEntry("channels", 2)
+                .containsEntry("clock_rate", 48_000L)
+                .containsEntry("channels", 2L)
                 .containsEntry("sdp_fmtp_line", "minptime=10");
-        assertThat(codecValues.get("clock_rate")).isInstanceOf(Integer.class);
+        assertThat(codecValues.get("clock_rate")).isInstanceOf(Long.class);
 
         RtcStats candidateStats = report.subscriberStats().get(0);
         assertThat(candidateStats.type()).isEqualTo(RtcStatsType.LOCAL_CANDIDATE);
@@ -196,8 +202,8 @@ class RtcStatsTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> pcValues = (Map<String, Object>) pcStats.values().get("pc");
         assertThat(pcValues)
-                .containsEntry("data_channels_opened", 2)
-                .containsEntry("data_channels_closed", 1);
+                .containsEntry("data_channels_opened", 2L)
+                .containsEntry("data_channels_closed", 1L);
 
         RtcStats playoutStats = report.subscriberStats().get(2);
         assertThat(playoutStats.type()).isEqualTo(RtcStatsType.MEDIA_PLAYOUT);
@@ -260,15 +266,42 @@ class RtcStatsTest {
                                             .buildPartial())
                                     .buildPartial())
                             .buildPartial();
+            io.github.kongweiguang.livekit.rtc.internal.proto.RtcStats trackVariant =
+                    io.github.kongweiguang.livekit.rtc.internal.proto.RtcStats.newBuilder()
+                            .setTrack(io.github.kongweiguang.livekit.rtc.internal.proto.RtcStats
+                                    .Track.getDefaultInstance())
+                            .buildPartial();
+            io.github.kongweiguang.livekit.rtc.internal.proto.RtcStats inbound =
+                    io.github.kongweiguang.livekit.rtc.internal.proto.RtcStats.newBuilder()
+                            .setInboundRtp(io.github.kongweiguang.livekit.rtc.internal.proto.RtcStats
+                                    .InboundRtp.newBuilder()
+                                    .setRtc(rtcData("inbound-1", 1001L))
+                                    .setStream(RtpStreamStats.newBuilder()
+                                            .setSsrc(0xF0000001)
+                                            .setKind("video")
+                                            .setTransportId("t-1")
+                                            .setCodecId("c-1")
+                                            .buildPartial())
+                                    .setReceived(ReceivedRtpStreamStats.newBuilder()
+                                            .setPacketsReceived(-1L)
+                                            .setPacketsLost(0L)
+                                            .setJitter(0.0)
+                                            .buildPartial())
+                                    .setInbound(fillRequired(InboundRtpStreamStats.newBuilder())
+                                            .buildPartial())
+                                    .buildPartial())
+                            .buildPartial();
             fake.emit(FfiEvent.newBuilder()
                     .setGetStats(GetStatsCallback.newBuilder()
                             .setAsyncId(request.getRequestAsyncId())
                             .addStats(certificate)
                             .addStats(stream)
+                            .addStats(trackVariant)
+                            .addStats(inbound)
                             .buildPartial())
                     .buildPartial());
             List<RtcStats> stats = future.get(5, TimeUnit.SECONDS);
-            assertThat(stats).hasSize(2);
+            assertThat(stats).hasSize(4);
             RtcStats mapped = stats.get(0);
             assertThat(mapped.type()).isEqualTo(RtcStatsType.CERTIFICATE);
             assertThat(mapped.id()).isEqualTo("cert-1");
@@ -280,8 +313,25 @@ class RtcStatsTest {
                     .containsEntry("fingerprint", "AB:CD")
                     .containsEntry("fingerprint_algorithm", "sha-256")
                     .containsEntry("issuer_certificate_id", "issuer-1");
-            assertThat(stats.get(1).type()).isEqualTo(RtcStatsType.UNKNOWN);
+            assertThat(stats.get(1).type()).isEqualTo(RtcStatsType.STREAM);
             assertThat(stats.get(1).values()).containsKey("stream");
+            assertThat(stats.get(2).type()).isEqualTo(RtcStatsType.TRACK);
+            assertThat(stats.get(3).type()).isEqualTo(RtcStatsType.INBOUND_RTP);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> inboundValues =
+                    (Map<String, Object>) stats.get(3).values();
+            @SuppressWarnings("unchecked")
+            Map<String, Object> inboundStream =
+                    (Map<String, Object>) inboundValues.get("stream");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> inboundReceived =
+                    (Map<String, Object>) inboundValues.get("received");
+            assertThat(inboundStream).containsEntry("ssrc", 4026531841L);
+            assertThat((Long) inboundStream.get("ssrc")).isPositive();
+            assertThat(inboundReceived)
+                    .containsEntry(
+                            "packets_received",
+                            new BigInteger("18446744073709551615"));
 
             CompletableFuture<List<RtcStats>> failedFuture = track.getStats();
             GetStatsRequest failedRequest = Phase5TestSupport
@@ -299,7 +349,7 @@ class RtcStatsTest {
                     .cause()
                     .hasMessageContaining("stats-failed");
         } finally {
-            track.closeNativeHandle();
+            DomainInternals.closeTrackHandle(track);
         }
     }
 
@@ -326,5 +376,28 @@ class RtcStatsTest {
                 .setId(id)
                 .setTimestamp(timestamp)
                 .buildPartial();
+    }
+
+    private static <B extends com.google.protobuf.Message.Builder> B fillRequired(B builder) {
+        for (com.google.protobuf.Descriptors.FieldDescriptor field
+                : builder.getDescriptorForType().getFields()) {
+            if (!field.isRequired() || builder.hasField(field)) {
+                continue;
+            }
+            switch (field.getJavaType()) {
+                case INT -> builder.setField(field, 0);
+                case LONG -> builder.setField(field, 0L);
+                case FLOAT -> builder.setField(field, 0.0f);
+                case DOUBLE -> builder.setField(field, 0.0d);
+                case BOOLEAN -> builder.setField(field, false);
+                case STRING -> builder.setField(field, "");
+                case BYTE_STRING -> builder.setField(field, com.google.protobuf.ByteString.EMPTY);
+                case ENUM -> builder.setField(field,
+                        field.getEnumType().getValues().get(0));
+                default -> throw new IllegalStateException(
+                        "Unsupported required field type " + field.getJavaType());
+            }
+        }
+        return builder;
     }
 }

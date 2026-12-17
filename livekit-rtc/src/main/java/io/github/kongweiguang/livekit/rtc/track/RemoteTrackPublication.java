@@ -4,11 +4,28 @@
 package io.github.kongweiguang.livekit.rtc.track;
 
 import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.TrackOperations;
 import java.util.Objects;
 
 /** Publication of a remote participant's track. */
 public final class RemoteTrackPublication extends TrackPublication {
+
+    static {
+        DomainInternals.registerRemotePublicationAccess(
+                new DomainInternals.RemoteTrackPublicationAccess() {
+                    @Override
+                    public void markSubscribed(RemoteTrackPublication publication) {
+                        publication.subscribed = true;
+                        publication.enabled = true;
+                    }
+
+                    @Override
+                    public void markUnsubscribed(RemoteTrackPublication publication) {
+                        publication.subscribed = false;
+                    }
+                });
+    }
 
     private volatile boolean subscribed;
     private volatile boolean enabled = true;
@@ -73,16 +90,5 @@ public final class RemoteTrackPublication extends TrackPublication {
                     "setVideoQuality requires a simulcasted publication (sid=" + sid() + ")");
         }
         TrackOperations.setRemoteTrackQuality(runtimeInternal(), this, quality);
-    }
-
-    /** Internal SDK plumbing: marks the publication subscribed with a new track. */
-    public void markSubscribed() {
-        this.subscribed = true;
-        this.enabled = true;
-    }
-
-    /** Internal SDK plumbing: clears subscription state on unsubscribe/unpublish/disconnect. */
-    public void markUnsubscribed() {
-        this.subscribed = false;
     }
 }

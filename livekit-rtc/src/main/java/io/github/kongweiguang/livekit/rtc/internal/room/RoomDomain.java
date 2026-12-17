@@ -40,6 +40,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantEncryptionSt
 import io.github.kongweiguang.livekit.rtc.internal.proto.LocalTrackPublished;
 import io.github.kongweiguang.livekit.rtc.internal.proto.LocalTrackRepublished;
 import io.github.kongweiguang.livekit.rtc.internal.proto.LocalTrackSubscribed;
+import io.github.kongweiguang.livekit.rtc.internal.proto.LocalDataTrackUnpublishRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.LocalTrackUnpublished;
 import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedBuffer;
 import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedParticipant;
@@ -148,6 +149,7 @@ public final class RoomDomain implements RoomEventSink {
     private volatile LocalParticipant localParticipant;
     private final Set<String> pendingLocalPublishedSids = new HashSet<>();
     private final Set<String> pendingLocalSubscribedSids = new HashSet<>();
+    private final Set<String> abandonedLocalPublicationSids = new HashSet<>();
     private final RoomDataStreams dataStreams;
     private volatile long localParticipantHandleId;
     private volatile E2EEManager e2eeManager;
@@ -224,8 +226,9 @@ public final class RoomDomain implements RoomEventSink {
                 }
                 TrackPublicationSnapshot publicationSnapshot =
                         DomainProtoMapping.publicationSnapshot(ownedPublication.getInfo());
-                remote.putPublication(new RemoteTrackPublication(
-                        room, publicationSnapshot, publicationHandle));
+                DomainInternals.putRemotePublication(remote,
+                        new RemoteTrackPublication(
+                                room, publicationSnapshot, publicationHandle));
             }
             newRemotes.add(remote);
         }
@@ -234,9 +237,11 @@ public final class RoomDomain implements RoomEventSink {
         this.localParticipantHandleId = localHandle;
         if (localHandle != 0L) {
             try {
+                long sessionGeneration = roomState.generation();
                 AutoCloseable rpcRegistration = state.runtime().registerRpcInvocationListener(
                         localHandle,
-                        event -> state.executeOnLane(() -> handleRpcInvocation(event)));
+                        event -> state.executeOnLane(
+                                () -> handleRpcInvocation(event, sessionGeneration)));
                 state.resources().register(rpcRegistration);
             } catch (RuntimeException e) {
                 LOGGER.warn("Failed to register RPC invocation listener for local handle {}",
@@ -277,6 +282,7 @@ public final class RoomDomain implements RoomEventSink {
         this.e2eeManager = new E2EEManager(room, null);
         pendingLocalPublishedSids.clear();
         pendingLocalSubscribedSids.clear();
+        abandonedLocalPublicationSids.clear();
     }
 
     // ------------------------------------------------------------------
@@ -312,15 +318,33 @@ public final class RoomDomain implements RoomEventSink {
             LOGGER.debug("participant_disconnected for untracked identity {}", identity);
             return true;
         }
-        participant.updateDisconnectReason(
-                RoomProtoMapping.disconnectReason(event.getDisconnectReason()));
+        DomainInternals.updateParticipantDisconnectReason(
+                participant, RoomProtoMapping.disconnectReason(event.getDisconnectReason()));
         for (RemoteTrackPublication publication : participant.trackPublications().values()) {
-            publication.markUnsubscribed();
+            DomainInternals.markUnsubscribed(publication);
         }
         refreshRemoteView();
         closeParticipantHandles(participant);
+        cleanupRemoteDataTracksForPublisher(identity);
         notifier.participantDisconnected(participant);
         return true;
+    }
+
+    private void cleanupRemoteDataTracksForPublisher(String identity) {
+        if (identity == null || identity.isEmpty()) {
+            return;
+        }
+        List<String> unpublished = new ArrayList<>();
+        for (RemoteDataTrack track : new ArrayList<>(dataTracks.values())) {
+            if (identity.equals(track.publisherIdentity())
+                    && dataTracks.remove(track.info().sid(), track)) {
+                closeQuietly(track::close);
+                unpublished.add(track.info().sid());
+            }
+        }
+        for (String sid : unpublished) {
+            notifier.dataTrackUnpublished(sid);
+        }
     }
 
     @Override
@@ -331,7 +355,7 @@ public final class RoomDomain implements RoomEventSink {
                     event.getParticipantIdentity());
             return true;
         }
-        participant.updateState(ParticipantState.ACTIVE);
+        DomainInternals.updateParticipantState(participant, ParticipantState.ACTIVE);
         notifier.participantActive(participant);
         return true;
     }
@@ -343,8 +367,12 @@ public final class RoomDomain implements RoomEventSink {
     @Override
     public boolean onLocalTrackPublished(RoomStateAccess roomState, LocalTrackPublished event) {
         String sid = event.getTrackSid();
+        if (abandonedLocalPublicationSids.contains(sid)) {
+            return true;
+        }
         LocalParticipant local = localParticipant;
-        LocalTrackPublication publication = local == null ? null : local.getPublication(sid);
+        LocalTrackPublication publication = local == null
+                ? null : DomainInternals.getLocalPublication(local, sid);
         if (publication == null) {
             pendingLocalPublishedSids.add(sid);
             return true;
@@ -355,7 +383,11 @@ public final class RoomDomain implements RoomEventSink {
 
     @Override
     public boolean onLocalTrackUnpublished(RoomStateAccess roomState, LocalTrackUnpublished event) {
-        retireLocalPublication(event.getPublicationSid());
+        String sid = event.getPublicationSid();
+        abandonedLocalPublicationSids.remove(sid);
+        pendingLocalPublishedSids.remove(sid);
+        pendingLocalSubscribedSids.remove(sid);
+        retireLocalPublication(sid);
         return true;
     }
 
@@ -367,19 +399,19 @@ public final class RoomDomain implements RoomEventSink {
         if (local == null) {
             return true;
         }
-        LocalTrackPublication publication = local.removePublication(previousSid);
+        LocalTrackPublication publication = DomainInternals.removeLocalPublication(local, previousSid);
         if (publication == null) {
             LOGGER.debug("local_track_republished for untracked publication sid {}", previousSid);
             return true;
         }
         TrackPublicationSnapshot snapshot =
                 DomainProtoMapping.publicationSnapshot(event.getInfo());
-        publication.applyInfo(snapshot);
-        local.putPublication(publication);
+        DomainInternals.applyPublicationInfo(publication, snapshot);
+        DomainInternals.putLocalPublication(local, publication);
         LocalTrack track = publication.track();
         if (track != null) {
-            track.updateSid(publication.sid());
-            track.attachRoom(room);
+            DomainInternals.updateTrackSid(track, publication.sid());
+            DomainInternals.attachTrackToRoom(track, room);
         }
         notifier.localTrackRepublished(publication, previousSid);
         return true;
@@ -388,8 +420,12 @@ public final class RoomDomain implements RoomEventSink {
     @Override
     public boolean onLocalTrackSubscribed(RoomStateAccess roomState, LocalTrackSubscribed event) {
         String sid = event.getTrackSid();
+        if (abandonedLocalPublicationSids.contains(sid)) {
+            return true;
+        }
         LocalParticipant local = localParticipant;
-        LocalTrackPublication publication = local == null ? null : local.getPublication(sid);
+        LocalTrackPublication publication = local == null
+                ? null : DomainInternals.getLocalPublication(local, sid);
         if (publication == null) {
             pendingLocalSubscribedSids.add(sid);
             return true;
@@ -401,16 +437,16 @@ public final class RoomDomain implements RoomEventSink {
     private void handleLocalTrackPublished(LocalTrackPublication publication) {
         LocalTrack track = publication.track();
         if (track != null) {
-            track.attachRoom(room);
+            DomainInternals.attachTrackToRoom(track, room);
         }
-        if (publication.markPublishEventEmitted()) {
+        if (DomainInternals.markPublishEventEmitted(publication)) {
             notifier.localTrackPublished(publication, track);
         }
     }
 
     private void handleLocalTrackSubscribed(LocalTrackPublication publication) {
-        publication.completeFirstSubscription();
-        if (publication.markSubscriptionEventEmitted()) {
+        DomainInternals.completeFirstSubscription(publication);
+        if (DomainInternals.markSubscriptionEventEmitted(publication)) {
             notifier.localTrackSubscribed(publication.track());
         }
     }
@@ -420,26 +456,24 @@ public final class RoomDomain implements RoomEventSink {
         if (local == null) {
             return false;
         }
-        LocalTrackPublication publication = local.removePublication(sid);
+        LocalTrackPublication publication = DomainInternals.removeLocalPublication(local, sid);
         if (publication == null) {
             LOGGER.debug("local_track_unpublished for untracked publication sid {}", sid);
             return false;
         }
+        pendingLocalPublishedSids.remove(sid);
+        pendingLocalSubscribedSids.remove(sid);
         LocalTrack track = publication.track();
         if (track != null) {
-            track.detachRoom();
+            DomainInternals.detachTrackFromRoom(track);
         }
-        publication.failFirstSubscription(
-                new LiveKitException("Track was unpublished before subscription"));
+        DomainInternals.failFirstSubscription(
+                publication, new LiveKitException("Track was unpublished before subscription"));
         if (track != null) {
-            closeQuietly(track::closeNativeHandle);
+            closeQuietly(() -> DomainInternals.closeTrackHandle(track));
         }
-        closeQuietly(publication::closeNativeHandle);
-        try {
-            notifier.localTrackUnpublished(publication);
-        } finally {
-            publication.clearTrack();
-        }
+        closeQuietly(() -> DomainInternals.closePublicationHandle(publication));
+        notifier.localTrackUnpublished(publication);
         return true;
     }
 
@@ -462,11 +496,12 @@ public final class RoomDomain implements RoomEventSink {
         }
         TrackPublicationSnapshot snapshot = DomainProtoMapping.publicationSnapshot(owned.getInfo());
         RemoteTrackPublication publication = new RemoteTrackPublication(room, snapshot, handleId);
-        RemoteTrackPublication existing = participant.getPublication(publication.sid());
+        RemoteTrackPublication existing =
+                DomainInternals.getRemotePublication(participant, publication.sid());
         if (existing != null) {
             closePublicationHandles(existing);
         }
-        participant.putPublication(publication);
+        DomainInternals.putRemotePublication(participant, publication);
         notifier.trackPublished(publication, participant);
         return true;
     }
@@ -480,17 +515,18 @@ public final class RoomDomain implements RoomEventSink {
             LOGGER.debug("track_unpublished for untracked participant {}", identity);
             return true;
         }
-        RemoteTrackPublication publication = participant.getPublication(sid);
+        RemoteTrackPublication publication =
+                DomainInternals.getRemotePublication(participant, sid);
         if (publication == null) {
             LOGGER.debug("track_unpublished for untracked publication sid {}", sid);
             return true;
         }
-        publication.markUnsubscribed();
+        DomainInternals.markUnsubscribed(publication);
         // Release native handles before removing the publication from the
         // participant's visible map so observers never see a removed
         // publication whose native handles are still pending cleanup.
         closePublicationHandles(publication);
-        participant.removePublication(sid);
+        DomainInternals.removeRemotePublication(participant, sid);
         notifier.trackUnpublished(publication, participant);
         return true;
     }
@@ -506,7 +542,8 @@ public final class RoomDomain implements RoomEventSink {
             LOGGER.debug("track_subscribed for untracked participant {}", identity);
             return false;
         }
-        RemoteTrackPublication publication = participant.getPublication(snapshot.sid());
+        RemoteTrackPublication publication =
+                DomainInternals.getRemotePublication(participant, snapshot.sid());
         if (publication == null) {
             LOGGER.debug("track_subscribed for untracked publication sid {}", snapshot.sid());
             return false;
@@ -519,12 +556,12 @@ public final class RoomDomain implements RoomEventSink {
                 : new RemoteVideoTrack(room, snapshot, handleId);
         RemoteTrack previous = publication.track();
         if (previous != null) {
-            previous.detachRoom();
-            closeQuietly(previous::closeNativeHandle);
+            DomainInternals.detachTrackFromRoom(previous);
+            closeQuietly(() -> DomainInternals.closeTrackHandle(previous));
         }
-        publication.updateTrack(track);
-        publication.markSubscribed();
-        track.attachRoom(room);
+        DomainInternals.updatePublicationTrack(publication, track);
+        DomainInternals.markSubscribed(publication);
+        DomainInternals.attachTrackToRoom(track, room);
         notifier.trackSubscribed(track, publication, participant);
         return true;
     }
@@ -536,20 +573,20 @@ public final class RoomDomain implements RoomEventSink {
         RemoteParticipant participant = remoteParticipants.get(identity);
         RemoteTrackPublication publication = participant == null
                 ? null
-                : participant.getPublication(sid);
+                : DomainInternals.getRemotePublication(participant, sid);
         if (participant == null || publication == null) {
             LOGGER.debug("track_unsubscribed for untracked participant {} or publication {}",
                     identity, sid);
             return true;
         }
         RemoteTrack track = publication.track();
-        publication.clearTrack();
-        publication.markUnsubscribed();
+        DomainInternals.clearPublicationTrack(publication);
+        DomainInternals.markUnsubscribed(publication);
         if (track == null) {
             return true;
         }
-        track.detachRoom();
-        closeQuietly(track::closeNativeHandle);
+        DomainInternals.detachTrackFromRoom(track);
+        closeQuietly(() -> DomainInternals.closeTrackHandle(track));
         notifier.trackUnsubscribed(track, publication, participant);
         return true;
     }
@@ -589,10 +626,10 @@ public final class RoomDomain implements RoomEventSink {
                     identity, trackSid);
             return;
         }
-        publication.updateMuted(muted);
+        DomainInternals.updatePublicationMuted(publication, muted);
         Track track = publication.track();
         if (track != null) {
-            track.updateMuted(muted);
+            DomainInternals.updateTrackMuted(track, muted);
         }
         if (muted) {
             notifier.trackMuted(participant, publication);
@@ -632,7 +669,7 @@ public final class RoomDomain implements RoomEventSink {
         }
         String oldMetadata = participant.metadata();
         String newMetadata = event.getMetadata();
-        participant.updateMetadata(newMetadata);
+        DomainInternals.updateParticipantMetadata(participant, newMetadata);
         notifier.participantMetadataChanged(participant, oldMetadata, newMetadata);
         return true;
     }
@@ -648,7 +685,7 @@ public final class RoomDomain implements RoomEventSink {
         }
         String oldName = participant.name();
         String newName = event.getName();
-        participant.updateName(newName);
+        DomainInternals.updateParticipantName(participant, newName);
         notifier.participantNameChanged(participant, oldName, newName);
         return true;
     }
@@ -670,7 +707,7 @@ public final class RoomDomain implements RoomEventSink {
         for (AttributesEntry entry : event.getChangedAttributesList()) {
             changed.put(entry.getKey(), entry.getValue());
         }
-        participant.updateAttributes(full);
+        DomainInternals.updateParticipantAttributes(participant, full);
         notifier.participantAttributesChanged(
                 participant, Collections.unmodifiableMap(changed));
         return true;
@@ -709,12 +746,6 @@ public final class RoomDomain implements RoomEventSink {
         RemoteDataTrack previous = dataTracks.put(info.sid(), track);
         if (previous != null && previous != track) {
             closeQuietly(previous::close);
-        }
-        try {
-            state.resources().register(track);
-        } catch (RuntimeException e) {
-            LOGGER.debug("Remote data track not registered with room resources: {}",
-                    e.getMessage());
         }
         notifier.dataTrackPublished(track);
         return true;
@@ -759,7 +790,7 @@ public final class RoomDomain implements RoomEventSink {
             return true;
         }
         ConnectionQuality quality = DomainProtoMapping.connectionQuality(event.getQuality());
-        participant.updateConnectionQuality(quality);
+        DomainInternals.updateParticipantConnectionQuality(participant, quality);
         notifier.connectionQualityChanged(participant, quality);
         return true;
     }
@@ -769,7 +800,8 @@ public final class RoomDomain implements RoomEventSink {
         for (ParticipantInfo info : event.getParticipantsList()) {
             Participant participant = retrieveParticipant(info.getIdentity());
             if (participant != null) {
-                participant.applyInfo(DomainProtoMapping.participantSnapshot(info));
+                DomainInternals.applyParticipantInfo(
+                        participant, DomainProtoMapping.participantSnapshot(info));
             }
         }
         return true;
@@ -782,7 +814,7 @@ public final class RoomDomain implements RoomEventSink {
                 == ConnectionState.DISCONNECTED) {
             for (RemoteParticipant participant : remoteParticipants.values()) {
                 for (RemoteTrackPublication publication : participant.trackPublications().values()) {
-                    publication.markUnsubscribed();
+                    DomainInternals.markUnsubscribed(publication);
                 }
             }
         }
@@ -874,18 +906,19 @@ public final class RoomDomain implements RoomEventSink {
     // Incoming RPC invocations
     // ------------------------------------------------------------------
 
-    private void handleRpcInvocation(FfiEvent event) {
+    private void handleRpcInvocation(FfiEvent event, long sessionGeneration) {
         if (event == null || !event.hasRpcMethodInvocation()) {
             return;
         }
         RpcMethodInvocationEvent invocation = event.getRpcMethodInvocation();
         LocalParticipant local = localParticipant;
         if (local == null || !state.isConnected()
+                || state.generation() != sessionGeneration
                 || invocation.getLocalParticipantHandle() != localParticipantHandleId) {
             return;
         }
         long invocationId = invocation.getInvocationId();
-        RpcHandler handler = local.findRpcHandler(invocation.getMethod());
+        RpcHandler handler = DomainInternals.findRpcHandler(local, invocation.getMethod());
         if (handler == null) {
             sendRpcResponse(invocationId, null, RpcError.builtIn(
                     RpcError.ErrorCode.UNSUPPORTED_METHOD));
@@ -957,7 +990,7 @@ public final class RoomDomain implements RoomEventSink {
         }
         FfiRuntime runtime = state.runtime();
         try {
-            local.withNativeHandle(localHandle -> {
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
                 RpcMethodInvocationResponseRequest.Builder builder =
                         RpcMethodInvocationResponseRequest.newBuilder()
                                 .setLocalParticipantHandle(localHandle)
@@ -1015,33 +1048,28 @@ public final class RoomDomain implements RoomEventSink {
         long generation = state.generation();
         FfiRuntime runtime = state.runtime();
         CompletableFuture<LocalTrackPublication> caller = new CompletableFuture<>();
-        CompletableFuture<FfiEvent> pending;
         try {
-            pending = local.withNativeHandle(localHandle -> track.withNativeHandle(trackHandle ->
-                    runtime.sendAsyncRequest(
-                            asyncId -> FfiRequest.newBuilder()
-                                    .setPublishTrack(PublishTrackRequest.newBuilder()
-                                            .setLocalParticipantHandle(localHandle)
-                                            .setTrackHandle(trackHandle)
-                                            .setOptions(DomainProtoMapping.toProto(options))
-                                            .setRequestAsyncId(asyncId)
-                                            .buildPartial())
-                                    .buildPartial(),
-                            FfiEvent.MessageCase.PUBLISH_TRACK,
-                            response -> response.getPublishTrack().getAsyncId(),
-                            event -> event,
-                            event -> runtime.dropOwnedHandles(event))));
+            DomainInternals.withLocalParticipantHandle(local, localHandle ->
+                    DomainInternals.withTrackHandle(track, trackHandle -> {
+                        state.sendOrderedRequest(
+                                asyncId -> FfiRequest.newBuilder()
+                                        .setPublishTrack(PublishTrackRequest.newBuilder()
+                                                .setLocalParticipantHandle(localHandle)
+                                                .setTrackHandle(trackHandle)
+                                                .setOptions(DomainProtoMapping.toProto(options))
+                                                .setRequestAsyncId(asyncId)
+                                                .buildPartial())
+                                        .buildPartial(),
+                                FfiEvent.MessageCase.PUBLISH_TRACK,
+                                response -> response.getPublishTrack().getAsyncId(),
+                                (event, error) -> completePublishTrack(
+                                        caller, generation, local, track, event, error));
+                        return null;
+                    }));
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(new LiveKitException(
                     "Failed to publish track: " + messageOf(t), t));
         }
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completePublishTrack(caller, generation, local, track, event, error)));
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -1052,74 +1080,157 @@ public final class RoomDomain implements RoomEventSink {
             LocalTrack track,
             FfiEvent event,
             Throwable error) {
-        if (error instanceof CancellationException) {
-            return;
-        }
-        if (caller.isCancelled()) {
+        if (error != null) {
             if (event != null) {
                 state.runtime().dropOwnedHandles(event);
             }
+            if (!caller.isCancelled()) {
+                Throwable cause = unwrap(error);
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "Failed to publish track: " + messageOf(cause), cause));
+            }
             return;
         }
-        if (error != null) {
-            Throwable cause = unwrap(error);
-            caller.completeExceptionally(
-                    new LiveKitException("Failed to publish track: " + messageOf(cause), cause));
+        if (event == null) {
+            if (!caller.isCancelled()) {
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "Failed to publish track: missing callback"));
+            }
             return;
         }
         if (!isSessionActive(generation) || localParticipant != local) {
-            if (event != null) {
-                state.runtime().dropOwnedHandles(event);
+            state.runtime().dropOwnedHandles(event);
+            if (!caller.isCancelled()) {
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "Room session closed while publishing track"));
             }
-            caller.completeExceptionally(
-                    new LiveKitException("Room session closed while publishing track"));
             return;
         }
         PublishTrackCallback callback = event.getPublishTrack();
         if (callback.hasError() && !callback.getError().isEmpty()) {
             state.runtime().dropOwnedHandles(event);
-            caller.completeExceptionally(
-                    new LiveKitException("Failed to publish track: " + callback.getError()));
+            if (!caller.isCancelled()) {
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "Failed to publish track: " + callback.getError()));
+            }
             return;
         }
         if (!callback.hasPublication()) {
             state.runtime().dropOwnedHandles(event);
-            caller.completeExceptionally(new LiveKitException(
-                    "PublishTrackCallback did not include a publication"));
+            if (!caller.isCancelled()) {
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "PublishTrackCallback did not include a publication"));
+            }
             return;
         }
         OwnedTrackPublication owned = callback.getPublication();
         long handleId = owned.getHandle().getId();
         if (handleId == 0L) {
-            caller.completeExceptionally(new LiveKitException(
-                    "PublishTrackCallback included an invalid publication handle"));
+            state.runtime().dropOwnedHandles(event);
+            if (!caller.isCancelled()) {
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "PublishTrackCallback included an invalid publication handle"));
+            }
             return;
         }
         TrackPublicationSnapshot snapshot =
                 DomainProtoMapping.publicationSnapshot(owned.getInfo());
+        String sid = snapshot.sid();
+        if (caller.isCancelled()) {
+            // Late success after caller cancellation: compensate native state
+            // by unpublishing the just-created publication and releasing both
+            // the callback publication handle and the abandoned track handle.
+            markLocalSidAbandoned(sid);
+            compensateUnpublishTrack(generation, local, sid);
+            state.runtime().dropHandle(handleId);
+            closeQuietly(() -> DomainInternals.closeTrackHandle(track));
+            return;
+        }
         LocalTrackPublication publication;
         try {
             publication = new LocalTrackPublication(room, snapshot, handleId);
         } catch (Throwable t) {
-            state.runtime().dropHandle(handleId);
-            caller.completeExceptionally(
-                    new LiveKitException("Failed to adopt published track handle", t));
+            if (caller.isCancelled()) {
+                markLocalSidAbandoned(sid);
+                compensateUnpublishTrack(generation, local, sid);
+                state.runtime().dropHandle(handleId);
+                closeQuietly(() -> DomainInternals.closeTrackHandle(track));
+            } else {
+                state.runtime().dropHandle(handleId);
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "Failed to adopt published track handle", t));
+            }
             return;
         }
-        publication.updateTrack(track);
-        track.updateSid(publication.sid());
-        LocalTrackPublication existing = local.getPublication(publication.sid());
+        DomainInternals.updatePublicationTrack(publication, track);
+        DomainInternals.updateTrackSid(track, publication.sid());
+        LocalTrackPublication existing =
+                DomainInternals.getLocalPublication(local, publication.sid());
         if (existing != null && existing != publication) {
             closePublicationHandles(existing);
         }
-        local.putPublication(publication);
+        DomainInternals.putLocalPublication(local, publication);
         if (pendingLocalPublishedSids.remove(publication.sid())) {
             handleLocalTrackPublished(publication);
         }
         if (pendingLocalSubscribedSids.remove(publication.sid())) {
             handleLocalTrackSubscribed(publication);
         }
-        caller.complete(publication);
+        final LocalTrackPublication deliveredPublication = publication;
+        state.runtime().runOnApplicationExecutor(() -> {
+            boolean delivered = caller.complete(deliveredPublication);
+            if (!delivered) {
+                state.executeOnLane(() -> compensateAdoptedTrackPublication(
+                        generation, local, deliveredPublication, track));
+            }
+        });
+    }
+
+    private void markLocalSidAbandoned(String sid) {
+        if (sid == null || sid.isEmpty()) {
+            return;
+        }
+        abandonedLocalPublicationSids.add(sid);
+        pendingLocalPublishedSids.remove(sid);
+        pendingLocalSubscribedSids.remove(sid);
+    }
+
+    private void compensateUnpublishTrack(
+            long generation, LocalParticipant local, String sid) {
+        if (sid == null || sid.isEmpty()
+                || !isSessionActive(generation) || localParticipant != local) {
+            return;
+        }
+        try {
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.runtime().sendRequest(FfiRequest.newBuilder()
+                        .setUnpublishTrack(UnpublishTrackRequest.newBuilder()
+                                .setLocalParticipantHandle(localHandle)
+                                .setTrackSid(sid)
+                                .setStopOnUnpublish(true)
+                                .buildPartial())
+                        .buildPartial());
+                return null;
+            });
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to compensate abandoned track publication {}", sid, t);
+        }
+    }
+
+    private void compensateAdoptedTrackPublication(
+            long generation,
+            LocalParticipant local,
+            LocalTrackPublication publication,
+            LocalTrack track) {
+        String sid = publication.sid();
+        markLocalSidAbandoned(sid);
+        compensateUnpublishTrack(generation, local, sid);
+        if (DomainInternals.removeLocalPublication(local, sid) == publication) {
+            closePublicationHandles(publication);
+        } else if (track != null) {
+            closeQuietly(() -> DomainInternals.closeTrackHandle(track));
+            closeQuietly(() -> DomainInternals.closePublicationHandle(publication));
+        }
     }
 
     public CompletableFuture<Void> unpublishTrack(String trackSid) {
@@ -1128,64 +1239,74 @@ public final class RoomDomain implements RoomEventSink {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
-        FfiRuntime runtime = state.runtime();
         CompletableFuture<Void> caller = new CompletableFuture<>();
-        CompletableFuture<FfiEvent> pending;
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> FfiRequest.newBuilder()
-                            .setUnpublishTrack(UnpublishTrackRequest.newBuilder()
-                                    .setLocalParticipantHandle(localHandle)
-                                    .setTrackSid(trackSid)
-                                    .setStopOnUnpublish(true)
-                                    .setRequestAsyncId(asyncId)
-                                    .buildPartial())
-                            .buildPartial(),
-                    FfiEvent.MessageCase.UNPUBLISH_TRACK,
-                    response -> response.getUnpublishTrack().getAsyncId(),
-                    event -> event,
-                    event -> runtime.dropOwnedHandles(event)));
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> FfiRequest.newBuilder()
+                                .setUnpublishTrack(UnpublishTrackRequest.newBuilder()
+                                        .setLocalParticipantHandle(localHandle)
+                                        .setTrackSid(trackSid)
+                                        .setStopOnUnpublish(true)
+                                        .setRequestAsyncId(asyncId)
+                                        .buildPartial())
+                                .buildPartial(),
+                        FfiEvent.MessageCase.UNPUBLISH_TRACK,
+                        response -> response.getUnpublishTrack().getAsyncId(),
+                        (event, error) -> completeUnpublishTrack(
+                                caller, generation, local, trackSid, event, error));
+                return null;
+            });
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(new LiveKitException(
                     "Failed to unpublish track: " + messageOf(t), t));
         }
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completeUnpublishTrack(caller, generation, trackSid, event, error)));
         return caller;
     }
 
     private void completeUnpublishTrack(
             CompletableFuture<Void> caller,
             long generation,
+            LocalParticipant local,
             String trackSid,
             FfiEvent event,
             Throwable error) {
-        if (error instanceof CancellationException) {
-            return;
-        }
         if (error != null) {
             if (!caller.isCancelled()) {
                 Throwable cause = unwrap(error);
-                caller.completeExceptionally(new LiveKitException(
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
                         "Failed to unpublish track: " + messageOf(cause), cause));
             }
             return;
         }
-        if (!caller.isCancelled() && !isSessionActive(generation)) {
-            caller.completeExceptionally(
-                    new LiveKitException("Room session closed while unpublishing track"));
+        // Generation checks apply even when the caller cancelled: a delayed
+        // callback from an earlier session must never retire a newer session.
+        if (!isSessionActive(generation) || localParticipant != local) {
+            if (!caller.isCancelled()) {
+                state.completeOffLaneExceptionally(caller,
+                        new LiveKitException("Room session closed while unpublishing track"));
+            }
+            return;
+        }
+        if (event == null) {
+            if (!caller.isCancelled()) {
+                state.completeOffLaneExceptionally(caller,
+                        new LiveKitException("Failed to unpublish track: missing callback"));
+            }
             return;
         }
         UnpublishTrackCallback callback = event.getUnpublishTrack();
         if (callback.hasError() && !callback.getError().isEmpty()) {
             if (!caller.isCancelled()) {
-                caller.completeExceptionally(new LiveKitException(
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
                         "Failed to unpublish track: " + callback.getError()));
             }
             return;
         }
         retireLocalPublication(trackSid);
-        caller.complete(null);
+        if (!caller.isCancelled()) {
+            state.completeOffLane(caller, null);
+        }
     }
 
     public CompletableFuture<LocalDataTrack> publishDataTrack(String name) {
@@ -1195,36 +1316,29 @@ public final class RoomDomain implements RoomEventSink {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
-        FfiRuntime runtime = state.runtime();
         CompletableFuture<LocalDataTrack> caller = new CompletableFuture<>();
-        CompletableFuture<FfiEvent> pending;
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> FfiRequest.newBuilder()
-                            .setPublishDataTrack(PublishDataTrackRequest.newBuilder()
-                                    .setLocalParticipantHandle(localHandle)
-                                    .setOptions(DataTrackOptions.newBuilder()
-                                            .setName(name)
-                                            .buildPartial())
-                                    .setRequestAsyncId(asyncId)
-                                    .buildPartial())
-                            .buildPartial(),
-                    FfiEvent.MessageCase.PUBLISH_DATA_TRACK,
-                    response -> response.getPublishDataTrack().getAsyncId(),
-                    event -> event,
-                    event -> runtime.dropOwnedHandles(event)));
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> FfiRequest.newBuilder()
+                                .setPublishDataTrack(PublishDataTrackRequest.newBuilder()
+                                        .setLocalParticipantHandle(localHandle)
+                                        .setOptions(DataTrackOptions.newBuilder()
+                                                .setName(name)
+                                                .buildPartial())
+                                        .setRequestAsyncId(asyncId)
+                                        .buildPartial())
+                                .buildPartial(),
+                        FfiEvent.MessageCase.PUBLISH_DATA_TRACK,
+                        response -> response.getPublishDataTrack().getAsyncId(),
+                        (event, error) -> completePublishDataTrack(
+                                caller, generation, local, name, event, error));
+                return null;
+            });
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(new LiveKitException(
                     "Failed to publish data track: " + messageOf(t), t));
         }
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completePublishDataTrack(
-                        caller, generation, local, name, event, error)));
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -1235,46 +1349,63 @@ public final class RoomDomain implements RoomEventSink {
             String name,
             FfiEvent event,
             Throwable error) {
-        if (error instanceof CancellationException) {
-            return;
-        }
-        if (caller.isCancelled()) {
+        if (error != null) {
             if (event != null) {
                 state.runtime().dropOwnedHandles(event);
             }
-            return;
-        }
-        if (error != null) {
-            Throwable cause = unwrap(error);
-            caller.completeExceptionally(new LiveKitException(
-                    "Failed to publish data track: " + messageOf(cause), cause));
+            if (!caller.isCancelled()) {
+                Throwable cause = unwrap(error);
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "Failed to publish data track: " + messageOf(cause), cause));
+            }
             return;
         }
         if (!isSessionActive(generation) || localParticipant != local) {
             state.runtime().dropOwnedHandles(event);
-            caller.completeExceptionally(new LiveKitException(
-                    "Room session closed while publishing data track " + name));
+            if (!caller.isCancelled()) {
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "Room session closed while publishing data track " + name));
+            }
+            return;
+        }
+        if (event == null) {
+            if (!caller.isCancelled()) {
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "Failed to publish data track: missing callback"));
+            }
             return;
         }
         PublishDataTrackCallback callback = event.getPublishDataTrack();
         if (callback.hasError()) {
             state.runtime().dropOwnedHandles(event);
-            var protoError = callback.getError();
-            caller.completeExceptionally(new LiveKitException(
-                    "Failed to publish data track: " + protoError.getMessage()
-                            + " (code " + protoError.getCode().getNumber() + ")"));
+            if (!caller.isCancelled()) {
+                var protoError = callback.getError();
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "Failed to publish data track: " + protoError.getMessage()
+                                + " (code " + protoError.getCode().getNumber() + ")"));
+            }
             return;
         }
         if (!callback.hasTrack()) {
             state.runtime().dropOwnedHandles(event);
-            caller.completeExceptionally(new LiveKitException(
-                    "PublishDataTrackCallback did not include a track"));
+            if (!caller.isCancelled()) {
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "PublishDataTrackCallback did not include a track"));
+            }
             return;
         }
         long handleId = callback.getTrack().getHandle().getId();
         if (handleId == 0L) {
-            caller.completeExceptionally(new LiveKitException(
-                    "PublishDataTrackCallback included an invalid handle"));
+            state.runtime().dropOwnedHandles(event);
+            if (!caller.isCancelled()) {
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "PublishDataTrackCallback included an invalid handle"));
+            }
+            return;
+        }
+        if (caller.isCancelled()) {
+            compensateUnpublishLocalDataTrack(generation, handleId);
+            state.runtime().dropHandle(handleId);
             return;
         }
         LocalDataTrack track;
@@ -1282,18 +1413,51 @@ public final class RoomDomain implements RoomEventSink {
             DataTrackInfo info = DomainProtoMapping.dataTrackInfo(callback.getTrack().getInfo());
             track = new LocalDataTrack(room, handleId, info);
         } catch (Throwable t) {
-            state.runtime().dropHandle(handleId);
-            caller.completeExceptionally(
-                    new LiveKitException("Failed to adopt published data track handle", t));
+            if (caller.isCancelled()) {
+                compensateUnpublishLocalDataTrack(generation, handleId);
+                state.runtime().dropHandle(handleId);
+            } else {
+                state.runtime().dropHandle(handleId);
+                state.completeOffLaneExceptionally(caller, new LiveKitException(
+                        "Failed to adopt published data track handle", t));
+            }
+            return;
+        }
+        final LocalDataTrack deliveredTrack = track;
+        state.runtime().runOnApplicationExecutor(() -> {
+            boolean delivered = caller.complete(deliveredTrack);
+            if (!delivered) {
+                state.executeOnLane(() -> compensateAdoptedLocalDataTrack(
+                        generation, deliveredTrack));
+            }
+        });
+    }
+
+    private void compensateUnpublishLocalDataTrack(long generation, long trackHandle) {
+        if (!state.isConnected() || state.generation() != generation) {
             return;
         }
         try {
-            state.resources().register(track);
-        } catch (RuntimeException e) {
-            LOGGER.debug("Local data track not registered with room resources: {}",
-                    e.getMessage());
+            state.runtime().sendRequest(FfiRequest.newBuilder()
+                    .setLocalDataTrackUnpublish(LocalDataTrackUnpublishRequest.newBuilder()
+                            .setTrackHandle(trackHandle)
+                            .buildPartial())
+                    .buildPartial());
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to compensate abandoned local data track {}", trackHandle, t);
         }
-        caller.complete(track);
+    }
+
+    private void compensateAdoptedLocalDataTrack(
+            long generation, LocalDataTrack track) {
+        if (isSessionActive(generation)) {
+            try {
+                track.unpublish();
+            } catch (Throwable t) {
+                LOGGER.warn("Failed to unpublish abandoned data track {}", track.info().sid(), t);
+            }
+        }
+        closeQuietly(track::close);
     }
 
     public CompletableFuture<Void> publishData(byte[] payload, DataPublishOptions options) {
@@ -1317,58 +1481,35 @@ public final class RoomDomain implements RoomEventSink {
         long address = buffer.address();
         int length = buffer.length();
         CompletableFuture<Void> caller = new CompletableFuture<>();
-        CompletableFuture<FfiEvent> pending;
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> {
-                        PublishDataRequest.Builder request = PublishDataRequest.newBuilder()
-                                .setLocalParticipantHandle(localHandle)
-                                .setDataPtr(address)
-                                .setDataLen(length)
-                                .setReliable(effective.kind() == DataPacketKind.RELIABLE)
-                                .addAllDestinationIdentities(effective.destinationIdentities())
-                                .setRequestAsyncId(asyncId);
-                        if (effective.topic() != null) {
-                            request.setTopic(effective.topic());
-                        }
-                        return FfiRequest.newBuilder()
-                                .setPublishData(request.buildPartial())
-                                .buildPartial();
-                    },
-                    FfiEvent.MessageCase.PUBLISH_DATA,
-                    response -> response.getPublishData().getAsyncId(),
-                    event -> event,
-                    event -> {
-                        try {
-                            if (event != null) {
-                                runtime.dropOwnedHandles(event);
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> {
+                            PublishDataRequest.Builder request = PublishDataRequest.newBuilder()
+                                    .setLocalParticipantHandle(localHandle)
+                                    .setDataPtr(address)
+                                    .setDataLen(length)
+                                    .setReliable(effective.kind() == DataPacketKind.RELIABLE)
+                                    .addAllDestinationIdentities(effective.destinationIdentities())
+                                    .setRequestAsyncId(asyncId);
+                            if (effective.topic() != null) {
+                                request.setTopic(effective.topic());
                             }
-                        } finally {
-                            guard.close();
-                        }
-                    }));
+                            return FfiRequest.newBuilder()
+                                    .setPublishData(request.buildPartial())
+                                    .buildPartial();
+                        },
+                        FfiEvent.MessageCase.PUBLISH_DATA,
+                        response -> response.getPublishData().getAsyncId(),
+                        (event, error) -> completePublishData(
+                                caller, generation, guard, event, error));
+                return null;
+            });
         } catch (Throwable t) {
             guard.close();
             return CompletableFuture.failedFuture(new LiveKitException(
                     "Failed to publish data: " + messageOf(t), t));
         }
-        pending.whenComplete((event, error) -> {
-            try {
-                state.executeOnLane(
-                        () -> completePublishData(caller, generation, guard, event, error));
-            } catch (Throwable t) {
-                guard.close();
-                if (!caller.isCancelled()) {
-                    caller.completeExceptionally(
-                            new LiveKitException("Failed to dispatch publish data callback", t));
-                }
-            }
-        });
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -1378,15 +1519,6 @@ public final class RoomDomain implements RoomEventSink {
             BufferGuard guard,
             FfiEvent event,
             Throwable error) {
-        if (error instanceof CancellationException) {
-            // The native callback has not arrived yet; PendingOperation's
-            // late-cancel cleanup owns closing the buffer when it does.
-            return;
-        }
-        if (caller.isCancelled()) {
-            guard.close();
-            return;
-        }
         Throwable failure = null;
         try {
             if (error != null) {
@@ -1395,22 +1527,28 @@ public final class RoomDomain implements RoomEventSink {
                         "Failed to publish data: " + messageOf(cause), cause);
             } else if (!isSessionActive(generation)) {
                 failure = new LiveKitException("Room session closed while publishing data");
-            } else {
+            } else if (event != null) {
+                state.runtime().dropOwnedHandles(event);
                 PublishDataCallback callback = event.getPublishData();
                 if (callback.hasError() && !callback.getError().isEmpty()) {
                     failure = new LiveKitException(
                             "Failed to publish data: " + callback.getError());
                 }
+            } else {
+                failure = new LiveKitException("Failed to publish data: missing callback");
             }
         } finally {
             // Close before completing the caller future so observers of the
             // completed future always see the native buffer released.
             guard.close();
         }
+        if (caller.isCancelled()) {
+            return;
+        }
         if (failure != null) {
-            caller.completeExceptionally(failure);
+            state.completeOffLaneExceptionally(caller, failure);
         } else {
-            caller.complete(null);
+            state.completeOffLane(caller, null);
         }
     }
 
@@ -1420,39 +1558,33 @@ public final class RoomDomain implements RoomEventSink {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
-        FfiRuntime runtime = state.runtime();
         CompletableFuture<Void> caller = new CompletableFuture<>();
-        CompletableFuture<FfiEvent> pending;
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> FfiRequest.newBuilder()
-                            .setSetLocalMetadata(SetLocalMetadataRequest.newBuilder()
-                                    .setLocalParticipantHandle(localHandle)
-                                    .setMetadata(metadata)
-                                    .setRequestAsyncId(asyncId)
-                                    .buildPartial())
-                            .buildPartial(),
-                    FfiEvent.MessageCase.SET_LOCAL_METADATA,
-                    response -> response.getSetLocalMetadata().getAsyncId(),
-                    event -> event,
-                    event -> runtime.dropOwnedHandles(event)));
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> FfiRequest.newBuilder()
+                                .setSetLocalMetadata(SetLocalMetadataRequest.newBuilder()
+                                        .setLocalParticipantHandle(localHandle)
+                                        .setMetadata(metadata)
+                                        .setRequestAsyncId(asyncId)
+                                        .buildPartial())
+                                .buildPartial(),
+                        FfiEvent.MessageCase.SET_LOCAL_METADATA,
+                        response -> response.getSetLocalMetadata().getAsyncId(),
+                        (event, error) -> completeSetLocal(
+                                caller, generation, "metadata", event, error,
+                                e -> {
+                                    SetLocalMetadataCallback callback = e.getSetLocalMetadata();
+                                    return callback.hasError() && !callback.getError().isEmpty()
+                                            ? callback.getError()
+                                            : null;
+                                }));
+                return null;
+            });
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(
                     new LiveKitException("Failed to set metadata: " + messageOf(t), t));
         }
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completeSetLocal(caller, generation, "metadata", event, error,
-                        e -> {
-                            SetLocalMetadataCallback callback = e.getSetLocalMetadata();
-                            return callback.hasError() && !callback.getError().isEmpty()
-                                    ? callback.getError()
-                                    : null;
-                        })));
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -1462,39 +1594,33 @@ public final class RoomDomain implements RoomEventSink {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
-        FfiRuntime runtime = state.runtime();
         CompletableFuture<Void> caller = new CompletableFuture<>();
-        CompletableFuture<FfiEvent> pending;
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> FfiRequest.newBuilder()
-                            .setSetLocalName(SetLocalNameRequest.newBuilder()
-                                    .setLocalParticipantHandle(localHandle)
-                                    .setName(name)
-                                    .setRequestAsyncId(asyncId)
-                                    .buildPartial())
-                            .buildPartial(),
-                    FfiEvent.MessageCase.SET_LOCAL_NAME,
-                    response -> response.getSetLocalName().getAsyncId(),
-                    event -> event,
-                    event -> runtime.dropOwnedHandles(event)));
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> FfiRequest.newBuilder()
+                                .setSetLocalName(SetLocalNameRequest.newBuilder()
+                                        .setLocalParticipantHandle(localHandle)
+                                        .setName(name)
+                                        .setRequestAsyncId(asyncId)
+                                        .buildPartial())
+                                .buildPartial(),
+                        FfiEvent.MessageCase.SET_LOCAL_NAME,
+                        response -> response.getSetLocalName().getAsyncId(),
+                        (event, error) -> completeSetLocal(
+                                caller, generation, "name", event, error,
+                                e -> {
+                                    SetLocalNameCallback callback = e.getSetLocalName();
+                                    return callback.hasError() && !callback.getError().isEmpty()
+                                            ? callback.getError()
+                                            : null;
+                                }));
+                return null;
+            });
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(
                     new LiveKitException("Failed to set name: " + messageOf(t), t));
         }
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completeSetLocal(caller, generation, "name", event, error,
-                        e -> {
-                            SetLocalNameCallback callback = e.getSetLocalName();
-                            return callback.hasError() && !callback.getError().isEmpty()
-                                    ? callback.getError()
-                                    : null;
-                        })));
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -1505,51 +1631,45 @@ public final class RoomDomain implements RoomEventSink {
             return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
         }
         long generation = state.generation();
-        FfiRuntime runtime = state.runtime();
         List<Map.Entry<String, String>> entries = new ArrayList<>();
         for (Map.Entry<String, String> entry : attributes.entrySet()) {
             entries.add(Map.entry(entry.getKey(), entry.getValue()));
         }
         CompletableFuture<Void> caller = new CompletableFuture<>();
-        CompletableFuture<FfiEvent> pending;
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> {
-                        SetLocalAttributesRequest.Builder request =
-                                SetLocalAttributesRequest.newBuilder()
-                                        .setLocalParticipantHandle(localHandle)
-                                        .setRequestAsyncId(asyncId);
-                        for (Map.Entry<String, String> entry : entries) {
-                            request.addAttributes(AttributesEntry.newBuilder()
-                                    .setKey(entry.getKey())
-                                    .setValue(entry.getValue())
-                                    .buildPartial());
-                        }
-                        return FfiRequest.newBuilder()
-                                .setSetLocalAttributes(request.buildPartial())
-                                .buildPartial();
-                    },
-                    FfiEvent.MessageCase.SET_LOCAL_ATTRIBUTES,
-                    response -> response.getSetLocalAttributes().getAsyncId(),
-                    event -> event,
-                    event -> runtime.dropOwnedHandles(event)));
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> {
+                            SetLocalAttributesRequest.Builder request =
+                                    SetLocalAttributesRequest.newBuilder()
+                                            .setLocalParticipantHandle(localHandle)
+                                            .setRequestAsyncId(asyncId);
+                            for (Map.Entry<String, String> entry : entries) {
+                                request.addAttributes(AttributesEntry.newBuilder()
+                                        .setKey(entry.getKey())
+                                        .setValue(entry.getValue())
+                                        .buildPartial());
+                            }
+                            return FfiRequest.newBuilder()
+                                    .setSetLocalAttributes(request.buildPartial())
+                                    .buildPartial();
+                        },
+                        FfiEvent.MessageCase.SET_LOCAL_ATTRIBUTES,
+                        response -> response.getSetLocalAttributes().getAsyncId(),
+                        (event, error) -> completeSetLocal(
+                                caller, generation, "attributes", event, error,
+                                e -> {
+                                    SetLocalAttributesCallback callback = e.getSetLocalAttributes();
+                                    return callback.hasError() && !callback.getError().isEmpty()
+                                            ? callback.getError()
+                                            : null;
+                                }));
+                return null;
+            });
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(
                     new LiveKitException("Failed to set attributes: " + messageOf(t), t));
         }
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completeSetLocal(caller, generation, "attributes", event, error,
-                        e -> {
-                            SetLocalAttributesCallback callback = e.getSetLocalAttributes();
-                            return callback.hasError() && !callback.getError().isEmpty()
-                                    ? callback.getError()
-                                    : null;
-                        })));
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -1560,31 +1680,33 @@ public final class RoomDomain implements RoomEventSink {
             FfiEvent event,
             Throwable error,
             Function<FfiEvent, String> errorExtractor) {
-        if (error instanceof CancellationException) {
-            return;
-        }
         if (caller.isCancelled()) {
             return;
         }
         if (error != null) {
             Throwable cause = unwrap(error);
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new LiveKitException("Failed to set " + field + ": " + messageOf(cause),
                             cause));
             return;
         }
         if (!isSessionActive(generation)) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new LiveKitException("Room session closed while setting " + field));
+            return;
+        }
+        if (event == null) {
+            state.completeOffLaneExceptionally(caller,
+                    new LiveKitException("Failed to set " + field + ": missing callback"));
             return;
         }
         String remoteError = errorExtractor.apply(event);
         if (remoteError != null) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new LiveKitException("Failed to set " + field + ": " + remoteError));
             return;
         }
-        caller.complete(null);
+        state.completeOffLane(caller, null);
     }
 
     public CompletableFuture<Void> setTrackSubscriptionPermissions(
@@ -1595,7 +1717,7 @@ public final class RoomDomain implements RoomEventSink {
         }
         FfiRuntime runtime = state.runtime();
         try {
-            local.withNativeHandle(localHandle -> {
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
                 SetTrackSubscriptionPermissionsRequest.Builder builder =
                         SetTrackSubscriptionPermissionsRequest.newBuilder()
                                 .setLocalParticipantHandle(localHandle)
@@ -1644,10 +1766,10 @@ public final class RoomDomain implements RoomEventSink {
 
     private static TrackPublication findPublication(Participant participant, String sid) {
         if (participant instanceof LocalParticipant local) {
-            return local.getPublication(sid);
+            return DomainInternals.getLocalPublication(local, sid);
         }
         if (participant instanceof RemoteParticipant remote) {
-            return remote.getPublication(sid);
+            return DomainInternals.getRemotePublication(remote, sid);
         }
         return null;
     }
@@ -1669,21 +1791,21 @@ public final class RoomDomain implements RoomEventSink {
                 closePublicationHandles(publication);
             }
         }
-        closeQuietly(participant::closeNativeHandle);
+        closeQuietly(() -> DomainInternals.closeParticipantHandle(participant));
     }
 
     private void closePublicationHandles(TrackPublication publication) {
         Track track = publication.track();
-        publication.clearTrack();
+        DomainInternals.clearPublicationTrack(publication);
         if (track != null) {
-            track.detachRoom();
-            closeQuietly(track::closeNativeHandle);
+            DomainInternals.detachTrackFromRoom(track);
+            closeQuietly(() -> DomainInternals.closeTrackHandle(track));
         }
         if (publication instanceof LocalTrackPublication localPublication) {
-            localPublication.failFirstSubscription(
-                    new LiveKitException("Room session closed"));
+            DomainInternals.failFirstSubscription(
+                    localPublication, new LiveKitException("Room session closed"));
         }
-        closeQuietly(publication::closeNativeHandle);
+        closeQuietly(() -> DomainInternals.closePublicationHandle(publication));
     }
 
     private static void closeQuietly(AutoCloseable closeable) {

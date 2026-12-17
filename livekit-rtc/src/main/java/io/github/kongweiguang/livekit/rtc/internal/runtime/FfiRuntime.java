@@ -643,6 +643,31 @@ public final class FfiRuntime {
         ensureRunningForRegistration();
         RoomRegistration registration =
                 new RoomRegistration(listener, onTerminalFailure, newSerialExecutor());
+        return installRoomRegistration(roomHandle, registration);
+    }
+
+    /**
+     * Registers a control-thread room sink that only enqueues onto the room's
+     * own serial state lane. Unlike {@link #registerRoomListener} this does not
+     * add an intermediate serial executor, so room events and ordered async
+     * operation callbacks enter the state lane from the exact same control
+     * dispatcher thread in native FIFO order.
+     *
+     * <p>The listener must never run user code inline.
+     */
+    public AutoCloseable registerOrderedRoomListener(
+            long roomHandle,
+            Consumer<RoomEvent> listener,
+            Consumer<Throwable> onTerminalFailure) {
+        Objects.requireNonNull(listener, "listener");
+        ensureRunningForRegistration();
+        RoomRegistration registration =
+                new RoomRegistration(listener, onTerminalFailure, null);
+        return installRoomRegistration(roomHandle, registration);
+    }
+
+    private AutoCloseable installRoomRegistration(
+            long roomHandle, RoomRegistration registration) {
         RoomRegistration previous = roomRegistrations.putIfAbsent(roomHandle, registration);
         if (previous != null) {
             throw new IllegalStateException(
@@ -1367,6 +1392,14 @@ public final class FfiRuntime {
         }
 
         private void dispatch(RoomEvent event) {
+            if (serialExecutor == null) {
+                try {
+                    listener.accept(event);
+                } catch (Throwable t) {
+                    LOGGER.error("Room listener failed for room {}", event.getRoomHandle(), t);
+                }
+                return;
+            }
             serialExecutor.execute(() -> {
                 try {
                     listener.accept(event);
@@ -1378,6 +1411,14 @@ public final class FfiRuntime {
 
         private void fail(Throwable error) {
             if (onTerminalFailure == null) {
+                return;
+            }
+            if (serialExecutor == null) {
+                try {
+                    onTerminalFailure.accept(error);
+                } catch (Throwable t) {
+                    LOGGER.error("Room terminal failure callback failed", t);
+                }
                 return;
             }
             serialExecutor.execute(() -> {

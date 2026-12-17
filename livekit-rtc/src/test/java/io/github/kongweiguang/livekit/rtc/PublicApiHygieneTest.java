@@ -152,6 +152,82 @@ class PublicApiHygieneTest {
                 .isTrue();
     }
 
+    @Test
+    void domainClassesDoNotExposeInternalLifecycleMutatorsOrHandleMethods() {
+        assertNoPublicMethods(
+                io.github.kongweiguang.livekit.rtc.track.Track.class,
+                "withNativeHandle",
+                "closeNativeHandle",
+                "applyInfo",
+                "updateTrack",
+                "updateMuted",
+                "updateSid",
+                "attachRoom",
+                "detachRoom",
+                "attachedRoom",
+                "addRoomContextListener");
+        assertNoPublicMethods(
+                io.github.kongweiguang.livekit.rtc.participant.Participant.class,
+                "withNativeHandle",
+                "closeNativeHandle",
+                "applyInfo",
+                "updateTrack",
+                "updateMetadata",
+                "updateName",
+                "updateAttributes",
+                "updateState",
+                "updateDisconnectReason",
+                "updateConnectionQuality");
+        assertNoPublicMethods(
+                io.github.kongweiguang.livekit.rtc.track.TrackPublication.class,
+                "withNativeHandle",
+                "closeNativeHandle",
+                "applyInfo",
+                "updateTrack",
+                "updateMuted",
+                "clearTrack");
+        assertNoPublicMethods(
+                io.github.kongweiguang.livekit.rtc.participant.LocalParticipant.class,
+                "withNativeHandle",
+                "closeNativeHandle",
+                "applyInfo",
+                "putPublication",
+                "removePublication",
+                "getPublication",
+                "findRpcHandler");
+        assertNoPublicMethods(
+                io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant.class,
+                "withNativeHandle",
+                "closeNativeHandle",
+                "applyInfo",
+                "putPublication",
+                "removePublication",
+                "getPublication");
+        assertNoPublicMethods(
+                io.github.kongweiguang.livekit.rtc.track.LocalTrackPublication.class,
+                "withNativeHandle",
+                "closeNativeHandle",
+                "completeFirstSubscription",
+                "failFirstSubscription",
+                "markPublishEventEmitted",
+                "markSubscriptionEventEmitted");
+        assertNoPublicMethods(
+                io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication.class,
+                "withNativeHandle",
+                "closeNativeHandle",
+                "markSubscribed",
+                "markUnsubscribed");
+    }
+
+    private static void assertNoPublicMethods(Class<?> type, String... forbidden) {
+        List<String> publicMethodNames = java.util.Arrays.stream(type.getMethods())
+                .map(Method::getName)
+                .toList();
+        assertThat(publicMethodNames)
+                .as(type.getSimpleName() + " public methods")
+                .doesNotContain(forbidden);
+    }
+
     private static List<Class<?>> discoverPublicClasses() throws Exception {
         Path classesDir = classesDirectory();
         ClassLoader classLoader = PublicApiHygieneTest.class.getClassLoader();

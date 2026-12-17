@@ -22,5 +22,7 @@ public enum RtcStatsType {
     LOCAL_CANDIDATE,
     REMOTE_CANDIDATE,
     CERTIFICATE,
+    STREAM,
+    TRACK,
     UNKNOWN
 }

@@ -15,6 +15,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.VideoStreamEvent;
 import io.github.kongweiguang.livekit.rtc.internal.proto.VideoStreamFromParticipantRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.VideoStreamType;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.MediaStreamQueue;
@@ -92,8 +93,11 @@ public final class VideoStream implements AutoCloseable, Iterable<VideoFrameEven
                         state::handleEvent,
                         state::handleTerminalFailure));
         VideoStream stream = adopt(runtime, opened, state.queue(), track);
-        VideoInternals.registerTrackStream(track, stream);
-        stream.registerRoomResource(track.attachedRoom());
+        if (!VideoInternals.registerTrackStream(track, stream)) {
+            stream.close();
+            return stream;
+        }
+        stream.registerRoomResource(DomainInternals.trackAttachedRoom(track));
         return stream;
     }
 

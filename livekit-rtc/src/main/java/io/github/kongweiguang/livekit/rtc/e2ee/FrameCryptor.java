@@ -20,13 +20,14 @@ import java.util.Objects;
  *
  * <p>Instances are snapshots returned by {@link E2EEManager#frameCryptors()};
  * mutating methods issue the corresponding native {@code E2eeRequest} using
- * the owning room handle.
+ * the owning room handle and the session generation that created the cryptor.
  */
 public final class FrameCryptor {
 
     private final Room room;
     private final String participantIdentity;
     private final String trackSid;
+    private final long sessionGeneration;
     private volatile int keyIndex;
     private volatile boolean enabled;
 
@@ -35,27 +36,38 @@ public final class FrameCryptor {
             String participantIdentity,
             String trackSid,
             int keyIndex,
-            boolean enabled) {
+            boolean enabled,
+            long sessionGeneration) {
         this.room = Objects.requireNonNull(room, "room");
         this.participantIdentity = Objects.requireNonNull(participantIdentity, "participantIdentity");
         this.trackSid = Objects.requireNonNull(trackSid, "trackSid");
         this.keyIndex = keyIndex;
         this.enabled = enabled;
+        this.sessionGeneration = sessionGeneration;
+    }
+
+    private void requireActiveSession() {
+        RoomInternals.stateMachine(room).requireActiveSession(
+                sessionGeneration, "FrameCryptor");
     }
 
     public String participantIdentity() {
+        requireActiveSession();
         return participantIdentity;
     }
 
     public String trackSid() {
+        requireActiveSession();
         return trackSid;
     }
 
     public int keyIndex() {
+        requireActiveSession();
         return keyIndex;
     }
 
     public boolean isEnabled() {
+        requireActiveSession();
         return enabled;
     }
 
@@ -84,6 +96,7 @@ public final class FrameCryptor {
     }
 
     private void send(E2eeRequest request) {
+        requireActiveSession();
         long roomHandle = RoomInternals.stateAccess(room).roomHandleId();
         if (roomHandle == 0L) {
             throw new LiveKitException("Room is not connected");

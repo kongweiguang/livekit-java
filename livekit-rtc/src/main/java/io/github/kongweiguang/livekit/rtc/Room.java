@@ -9,6 +9,7 @@ import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
 import io.github.kongweiguang.livekit.rtc.data.TextStreamHandler;
 import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
 import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionState;
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomDomain;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomEventNotifier;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomEventRouter;
@@ -16,6 +17,7 @@ import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomSessionStateMachine;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomStateAccess;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import io.github.kongweiguang.livekit.rtc.internal.runtime.SerialExecutor;
 import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
 import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
 import io.github.kongweiguang.livekit.rtc.participant.Participant;
@@ -63,6 +65,7 @@ public final class Room implements AutoCloseable {
 
     private final RoomSessionStateMachine stateMachine;
     private final RoomDomain domain;
+    private final SerialExecutor callbackLane;
     private final CopyOnWriteArrayList<ListenerEntry> listeners = new CopyOnWriteArrayList<>();
 
     /** Creates a room backed by the process-wide FFI runtime. */
@@ -75,6 +78,11 @@ public final class Room implements AutoCloseable {
      */
     Room(FfiRuntime runtime) {
         Objects.requireNonNull(runtime, "runtime");
+        // User listeners never run on the native control dispatcher or the
+        // room state mutation lane; they run on their own ordered application
+        // lane so blocking inside a listener can never deadlock state updates
+        // or public future completion.
+        this.callbackLane = runtime.newSerialExecutor();
         Notifier notifier = new Notifier();
         this.stateMachine = new RoomSessionStateMachine(runtime, notifier);
         this.domain = new RoomDomain(this, stateMachine, notifier);
@@ -609,6 +617,10 @@ public final class Room implements AutoCloseable {
         }
     }
 
+    private void notifyListeners(Consumer<RoomListener> invoker) {
+        callbackLane.execute(() -> dispatch(invoker));
+    }
+
     /** Ergonomic callback for {@link RoomListener#onTrackSubscribed}. */
     @FunctionalInterface
     public interface TrackSubscribedCallback {
@@ -641,99 +653,108 @@ public final class Room implements AutoCloseable {
 
         @Override
         public void connected() {
-            dispatch(listener -> listener.onConnected(Room.this));
+            notifyListeners(listener -> listener.onConnected(Room.this));
         }
 
         @Override
         public void disconnected(DisconnectReason reason) {
-            dispatch(listener -> listener.onDisconnected(Room.this, reason));
+            notifyListeners(listener -> listener.onDisconnected(Room.this, reason));
         }
 
         @Override
         public void reconnecting() {
-            dispatch(listener -> listener.onReconnecting(Room.this));
+            notifyListeners(listener -> listener.onReconnecting(Room.this));
         }
 
         @Override
         public void reconnected() {
-            dispatch(listener -> listener.onReconnected(Room.this));
+            notifyListeners(listener -> listener.onReconnected(Room.this));
         }
 
         @Override
         public void connectionStateChanged(ConnectionState state) {
-            dispatch(listener -> listener.onConnectionStateChanged(Room.this, state));
+            notifyListeners(listener -> listener.onConnectionStateChanged(Room.this, state));
         }
 
         @Override
         public void roomUpdated() {
-            dispatch(listener -> listener.onRoomUpdated(Room.this));
+            notifyListeners(listener -> listener.onRoomUpdated(Room.this));
         }
 
         @Override
         public void roomMetadataChanged(String oldMetadata, String newMetadata) {
-            dispatch(listener ->
+            notifyListeners(listener ->
                     listener.onRoomMetadataChanged(Room.this, oldMetadata, newMetadata));
         }
 
         @Override
         public void moved() {
-            dispatch(listener -> listener.onMoved(Room.this));
+            notifyListeners(listener -> listener.onMoved(Room.this));
         }
 
         @Override
         public void tokenRefreshed() {
-            dispatch(listener -> listener.onTokenRefreshed(Room.this));
+            notifyListeners(listener -> listener.onTokenRefreshed(Room.this));
         }
 
         @Override
         public void participantConnected(RemoteParticipant participant) {
-            dispatch(listener -> listener.onParticipantConnected(Room.this, participant));
+            notifyListeners(listener -> listener.onParticipantConnected(Room.this, participant));
         }
 
         @Override
         public void participantDisconnected(RemoteParticipant participant) {
-            dispatch(listener -> listener.onParticipantDisconnected(Room.this, participant));
+            notifyListeners(listener -> listener.onParticipantDisconnected(Room.this, participant));
         }
 
         @Override
         public void participantActive(RemoteParticipant participant) {
-            dispatch(listener -> listener.onParticipantActive(Room.this, participant));
+            notifyListeners(listener -> listener.onParticipantActive(Room.this, participant));
         }
 
         @Override
         public void localTrackPublished(LocalTrackPublication publication, LocalTrack track) {
-            dispatch(listener -> listener.onLocalTrackPublished(
+            notifyListeners(listener -> listener.onLocalTrackPublished(
                     Room.this, publication, track));
         }
 
         @Override
         public void localTrackUnpublished(LocalTrackPublication publication) {
-            dispatch(listener -> listener.onLocalTrackUnpublished(Room.this, publication));
+            callbackLane.execute(() -> {
+                try {
+                    dispatch(listener -> listener.onLocalTrackUnpublished(Room.this, publication));
+                } finally {
+                    // Clear the publication's track reference only after user
+                    // listeners observed it; state map removal already happened
+                    // on the state lane before this callback was queued.
+                    DomainInternals.clearPublicationTrack(publication);
+                }
+            });
         }
 
         @Override
         public void localTrackRepublished(
                 LocalTrackPublication publication, String previousSid) {
-            dispatch(listener -> listener.onLocalTrackRepublished(
+            notifyListeners(listener -> listener.onLocalTrackRepublished(
                     Room.this, publication, previousSid));
         }
 
         @Override
         public void localTrackSubscribed(LocalTrack track) {
-            dispatch(listener -> listener.onLocalTrackSubscribed(Room.this, track));
+            notifyListeners(listener -> listener.onLocalTrackSubscribed(Room.this, track));
         }
 
         @Override
         public void trackPublished(
                 RemoteTrackPublication publication, RemoteParticipant participant) {
-            dispatch(listener -> listener.onTrackPublished(
+            notifyListeners(listener -> listener.onTrackPublished(
                     Room.this, publication, participant));
         }
 
         @Override
         public void trackUnpublished(
                 RemoteTrackPublication publication, RemoteParticipant participant) {
-            dispatch(listener -> listener.onTrackUnpublished(
+            notifyListeners(listener -> listener.onTrackUnpublished(
                     Room.this, publication, participant));
         }
 
@@ -742,7 +763,7 @@ public final class Room implements AutoCloseable {
                 RemoteTrack track,
                 RemoteTrackPublication publication,
                 RemoteParticipant participant) {
-            dispatch(listener -> listener.onTrackSubscribed(
+            notifyListeners(listener -> listener.onTrackSubscribed(
                     Room.this, track, publication, participant));
         }
 
@@ -751,91 +772,91 @@ public final class Room implements AutoCloseable {
                 RemoteTrack track,
                 RemoteTrackPublication publication,
                 RemoteParticipant participant) {
-            dispatch(listener -> listener.onTrackUnsubscribed(
+            notifyListeners(listener -> listener.onTrackUnsubscribed(
                     Room.this, track, publication, participant));
         }
 
         @Override
         public void trackSubscriptionFailed(
                 RemoteParticipant participant, String trackSid, String error) {
-            dispatch(listener -> listener.onTrackSubscriptionFailed(
+            notifyListeners(listener -> listener.onTrackSubscriptionFailed(
                     Room.this, participant, trackSid, error));
         }
 
         @Override
         public void trackMuted(Participant participant, TrackPublication publication) {
-            dispatch(listener -> listener.onTrackMuted(Room.this, participant, publication));
+            notifyListeners(listener -> listener.onTrackMuted(Room.this, participant, publication));
         }
 
         @Override
         public void trackUnmuted(Participant participant, TrackPublication publication) {
-            dispatch(listener -> listener.onTrackUnmuted(Room.this, participant, publication));
+            notifyListeners(listener -> listener.onTrackUnmuted(Room.this, participant, publication));
         }
 
         @Override
         public void activeSpeakersChanged(List<Participant> activeSpeakers) {
-            dispatch(listener -> listener.onActiveSpeakersChanged(Room.this, activeSpeakers));
+            notifyListeners(listener -> listener.onActiveSpeakersChanged(Room.this, activeSpeakers));
         }
 
         @Override
         public void participantMetadataChanged(
                 Participant participant, String oldMetadata, String newMetadata) {
-            dispatch(listener -> listener.onParticipantMetadataChanged(
+            notifyListeners(listener -> listener.onParticipantMetadataChanged(
                     Room.this, participant, oldMetadata, newMetadata));
         }
 
         @Override
         public void participantNameChanged(
                 Participant participant, String oldName, String newName) {
-            dispatch(listener -> listener.onParticipantNameChanged(
+            notifyListeners(listener -> listener.onParticipantNameChanged(
                     Room.this, participant, oldName, newName));
         }
 
         @Override
         public void participantAttributesChanged(
                 Participant participant, Map<String, String> changedAttributes) {
-            dispatch(listener -> listener.onParticipantAttributesChanged(
+            notifyListeners(listener -> listener.onParticipantAttributesChanged(
                     Room.this, participant, changedAttributes));
         }
 
         @Override
         public void participantPermissionsChanged(Participant participant) {
-            dispatch(listener -> listener.onParticipantPermissionsChanged(Room.this, participant));
+            notifyListeners(listener -> listener.onParticipantPermissionsChanged(Room.this, participant));
         }
 
         @Override
         public void connectionQualityChanged(
                 Participant participant, ConnectionQuality quality) {
-            dispatch(listener -> listener.onConnectionQualityChanged(
+            notifyListeners(listener -> listener.onConnectionQualityChanged(
                     Room.this, participant, quality));
         }
 
         @Override
         public void e2eeStateChanged(Participant participant, EncryptionState state) {
-            dispatch(listener -> listener.onE2eeStateChanged(Room.this, participant, state));
+            notifyListeners(listener -> listener.onE2eeStateChanged(Room.this, participant, state));
         }
 
         @Override
         public void participantEncryptionStatusChanged(
                 Participant participant, boolean isEncrypted) {
-            dispatch(listener -> listener.onParticipantEncryptionStatusChanged(
+            notifyListeners(listener -> listener.onParticipantEncryptionStatusChanged(
                     Room.this, participant, isEncrypted));
         }
 
         @Override
         public void dataTrackPublished(
                 io.github.kongweiguang.livekit.rtc.data.RemoteDataTrack track) {
-            dispatch(listener -> listener.onDataTrackPublished(Room.this, track));
+            notifyListeners(listener -> listener.onDataTrackPublished(Room.this, track));
         }
 
         @Override
         public void dataTrackUnpublished(String sid) {
-            dispatch(listener -> listener.onDataTrackUnpublished(Room.this, sid));
+            notifyListeners(listener -> listener.onDataTrackUnpublished(Room.this, sid));
         }
 
         @Override
         public void dataReceived(DataPacket packet) {
-            dispatch(listener -> listener.onDataReceived(Room.this, packet));
+            notifyListeners(listener -> listener.onDataReceived(Room.this, packet));
         }
 
         @Override
@@ -843,13 +864,13 @@ public final class Room implements AutoCloseable {
                 List<TranscriptionSegment> segments,
                 Participant participant,
                 TrackPublication publication) {
-            dispatch(listener -> listener.onTranscriptionReceived(
+            notifyListeners(listener -> listener.onTranscriptionReceived(
                     Room.this, segments, participant, publication));
         }
 
         @Override
         public void sipDtmfReceived(SipDTMF dtmf) {
-            dispatch(listener -> listener.onSipDtmfReceived(Room.this, dtmf));
+            notifyListeners(listener -> listener.onSipDtmfReceived(Room.this, dtmf));
         }
     }
 

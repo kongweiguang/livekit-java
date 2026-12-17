@@ -6,6 +6,7 @@ package io.github.kongweiguang.livekit.rtc.track;
 import io.github.kongweiguang.livekit.rtc.Room;
 import io.github.kongweiguang.livekit.rtc.e2ee.EncryptionType;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import java.util.List;
@@ -20,6 +21,59 @@ import java.util.function.LongFunction;
  * updated on the room serial lane and read through volatile references.
  */
 public abstract class TrackPublication {
+
+    static {
+        DomainInternals.registerPublicationAccess(new DomainInternals.TrackPublicationAccess() {
+            @Override
+            public FfiRuntime runtime(TrackPublication publication) {
+                return publication.runtime;
+            }
+
+            @Override
+            public <T> T withNativeHandle(
+                    TrackPublication publication, LongFunction<T> action) {
+                return publication.handle.withBorrow(action);
+            }
+
+            @Override
+            public void closeNativeHandle(TrackPublication publication) {
+                publication.handle.close();
+            }
+
+            @Override
+            public void updateMuted(TrackPublication publication, boolean muted) {
+                publication.muted = muted;
+            }
+
+            @Override
+            public void updateTrack(TrackPublication publication, Track track) {
+                publication.track = track;
+            }
+
+            @Override
+            public void clearTrack(TrackPublication publication) {
+                publication.track = null;
+            }
+
+            @Override
+            public void applyInfo(
+                    TrackPublication publication, TrackPublicationSnapshot snapshot) {
+                Objects.requireNonNull(snapshot, "snapshot");
+                publication.sid = snapshot.sid();
+                publication.name = snapshot.name();
+                publication.kind = snapshot.kind();
+                publication.source = snapshot.source();
+                publication.simulcasted = snapshot.simulcasted();
+                publication.width = snapshot.width();
+                publication.height = snapshot.height();
+                publication.mimeType = snapshot.mimeType();
+                publication.muted = snapshot.muted();
+                publication.encryptionType = snapshot.encryptionType();
+                publication.audioFeatures = snapshot.audioFeatures();
+                publication.frameMetadataFeatures = snapshot.frameMetadataFeatures();
+            }
+        });
+    }
 
     private final FfiRuntime runtime;
     private final FfiHandle handle;
@@ -108,48 +162,6 @@ public abstract class TrackPublication {
     /** Subscribed/published track backing this publication, or {@code null}. */
     public Track track() {
         return track;
-    }
-
-    /** Internal SDK plumbing: borrows the publication handle for a native request. */
-    public <T> T withNativeHandle(LongFunction<T> action) {
-        return handle.withBorrow(Objects.requireNonNull(action, "action"));
-    }
-
-    /** Internal SDK plumbing: drops the owned native publication handle once. */
-    public void closeNativeHandle() {
-        handle.close();
-    }
-
-    /** Internal SDK plumbing: applies a mute state change from an event. */
-    public void updateMuted(boolean newMuted) {
-        this.muted = newMuted;
-    }
-
-    /** Internal SDK plumbing: attaches the track backing this publication. */
-    public void updateTrack(Track newTrack) {
-        this.track = newTrack;
-    }
-
-    /** Internal SDK plumbing: clears the track reference after unpublish/unsubscribe. */
-    public void clearTrack() {
-        this.track = null;
-    }
-
-    /** Internal SDK plumbing: replaces all publication metadata in place on republish. */
-    public void applyInfo(TrackPublicationSnapshot snapshot) {
-        Objects.requireNonNull(snapshot, "snapshot");
-        this.sid = snapshot.sid();
-        this.name = snapshot.name();
-        this.kind = snapshot.kind();
-        this.source = snapshot.source();
-        this.simulcasted = snapshot.simulcasted();
-        this.width = snapshot.width();
-        this.height = snapshot.height();
-        this.mimeType = snapshot.mimeType();
-        this.muted = snapshot.muted();
-        this.encryptionType = snapshot.encryptionType();
-        this.audioFeatures = snapshot.audioFeatures();
-        this.frameMetadataFeatures = snapshot.frameMetadataFeatures();
     }
 
     FfiRuntime runtimeInternal() {

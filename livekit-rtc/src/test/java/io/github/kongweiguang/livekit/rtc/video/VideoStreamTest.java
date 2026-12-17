@@ -3,6 +3,8 @@
  */
 package io.github.kongweiguang.livekit.rtc.video;
 
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -107,7 +109,7 @@ class VideoStreamTest {
         fake.trackHandle(streamHandle);
         fake.trackHandle(frameHandle);
         LocalVideoTrack track = standaloneTrack(trackHandle);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
 
         byte[] pixels = new byte[] {
                 1, 2, 3, 4, 5, 6, 7, 8,
@@ -181,7 +183,7 @@ class VideoStreamTest {
         fake.trackHandle(trackHandle);
         fake.trackHandle(streamHandle);
         LocalVideoTrack track = standaloneTrack(trackHandle);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
 
         long[] frameHandles = {8111L, 8112L, 8113L};
         long[] addresses = {0x210000L, 0x210100L, 0x210200L};
@@ -231,7 +233,7 @@ class VideoStreamTest {
         fake.trackHandle(frameHandle);
         fake.preloadMemory(address, new byte[] {77, 1, 2, 3});
         LocalVideoTrack track = standaloneTrack(trackHandle);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
         fake.requestHandler = request -> request.getMessageCase()
                 == FfiRequest.MessageCase.NEW_VIDEO_STREAM
                         ? newStreamResponse(streamHandle)
@@ -260,7 +262,7 @@ class VideoStreamTest {
         fake.trackHandle(trackHandle);
         fake.trackHandle(streamHandle);
         LocalVideoTrack track = standaloneTrack(trackHandle);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
 
         long[] frameHandles = {8131L, 8132L, 8133L, 8134L};
         long[] addresses = {0x230000L, 0x230100L, 0x230200L, 0x230300L};
@@ -326,7 +328,7 @@ class VideoStreamTest {
                         io.github.kongweiguang.livekit.rtc.participant.ParticipantState.JOINED,
                         io.github.kongweiguang.livekit.rtc.DisconnectReason.UNKNOWN),
                 participantHandle);
-        cleanup.add(participant::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeParticipantHandle(participant));
 
         fake.requestHandler = request -> request.getMessageCase()
                 == FfiRequest.MessageCase.VIDEO_STREAM_FROM_PARTICIPANT
@@ -445,7 +447,7 @@ class VideoStreamTest {
 
         VideoStream stream = VideoStream.fromTrack(track);
         cleanup.add(stream);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
         assertThat(stream.isEnded()).isFalse();
 
         room.close();

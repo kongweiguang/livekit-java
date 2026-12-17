@@ -3,6 +3,8 @@
  */
 package io.github.kongweiguang.livekit.rtc.examples;
 
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
+
 import io.github.kongweiguang.livekit.rtc.LiveKitRtc;
 import io.github.kongweiguang.livekit.rtc.audio.AudioSource;
 import io.github.kongweiguang.livekit.rtc.track.LocalAudioTrack;
@@ -30,11 +32,11 @@ public final class PackagedConsumerSmoke {
         LocalAudioTrack track = null;
         try {
             track = LocalAudioTrack.createAudioTrack("packaged-consumer-smoke", source);
-            track.closeNativeHandle();
+            DomainInternals.closeTrackHandle(track);
             track = null;
         } finally {
             if (track != null) {
-                track.closeNativeHandle();
+                DomainInternals.closeTrackHandle(track);
             }
             source.close();
             LiveKitRtc.shutdown();

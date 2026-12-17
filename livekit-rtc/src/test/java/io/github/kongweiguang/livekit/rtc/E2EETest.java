@@ -118,31 +118,10 @@ class E2EETest {
                 .isEqualTo(io.github.kongweiguang.livekit.rtc.internal.proto
                         .KeyDerivationFunction.HKDF);
 
-        // extension path also serializes an E2EEOptions marker.
-        Phase5TestSupport.FakeFfiTransport secondFake = new Phase5TestSupport.FakeFfiTransport();
-        FfiRuntime secondRuntime = FfiRuntime.create(secondFake, FfiRuntime.Config.defaults());
-        Room second = new Room(secondRuntime);
-        try {
-            RoomOptions viaExtension = RoomOptions.builder()
-                    .addExtension(new E2EEOptions(EncryptionType.GCM))
-                    .build();
-            secondFake.trackHandle(6000L);
-            secondFake.trackHandle(6001L);
-            second.connect("ws://localhost:7880", "tok", viaExtension);
-            ConnectRequest extConnect = Phase5TestSupport
-                    .lastRequest(secondFake, FfiRequest.MessageCase.CONNECT).getConnect();
-            assertThat(extConnect.getOptions().hasEncryption()).isTrue();
-            assertThat(extConnect.getOptions().getEncryption().getEncryptionType())
-                    .isEqualTo(io.github.kongweiguang.livekit.rtc.internal.proto
-                            .EncryptionType.GCM);
-        } finally {
-            second.close();
-            secondRuntime.shutdown();
-        }
     }
 
     @Test
-    void keyProviderSetExportRatchetAndSifTrailer() throws Exception {
+    void keyProviderSetExportRatchetAndRejectsMissingKeyFields() throws Exception {
         byte[] initialKey = "initial-key".getBytes(StandardCharsets.UTF_8);
         E2EEOptions encryption = new E2EEOptions(
                 EncryptionType.GCM,
@@ -220,13 +199,42 @@ class E2EETest {
         assertThat(lastE2ee().getRatchetKey().getParticipantIdentity()).isEqualTo("alice");
         assertThat(lastE2ee().getRatchetKey().getKeyIndex()).isEqualTo(7);
 
-        byte[] trailer = new byte[] {1, 2, 3};
-        keyProvider.setSifTrailer(trailer);
-        trailer[0] = 9;
-        assertThat(keyProvider.sifTrailer()).containsExactly(1, 2, 3);
-        byte[] trailerCopy = keyProvider.sifTrailer();
-        trailerCopy[0] = 8;
-        assertThat(keyProvider.sifTrailer()).containsExactly(1, 2, 3);
+        // Missing optional key bytes must fail clearly instead of returning an
+        // empty byte array indistinguishable from a real empty key.
+        fake.responder = request -> {
+            if (request.getMessageCase() != FfiRequest.MessageCase.E2EE) {
+                return Phase5TestSupport.FakeFfiTransport.defaultResponse(request);
+            }
+            E2eeRequest e2ee = request.getE2Ee();
+            E2eeResponse response = switch (e2ee.getMessageCase()) {
+                case GET_SHARED_KEY -> E2eeResponse.newBuilder()
+                        .setGetSharedKey(GetSharedKeyResponse.getDefaultInstance())
+                        .buildPartial();
+                case RATCHET_SHARED_KEY -> E2eeResponse.newBuilder()
+                        .setRatchetSharedKey(RatchetSharedKeyResponse.getDefaultInstance())
+                        .buildPartial();
+                case GET_KEY -> E2eeResponse.newBuilder()
+                        .setGetKey(GetKeyResponse.getDefaultInstance())
+                        .buildPartial();
+                case RATCHET_KEY -> E2eeResponse.newBuilder()
+                        .setRatchetKey(RatchetKeyResponse.getDefaultInstance())
+                        .buildPartial();
+                default -> E2eeResponse.getDefaultInstance();
+            };
+            return FfiResponse.newBuilder().setE2Ee(response).buildPartial();
+        };
+        assertThatThrownBy(() -> keyProvider.exportSharedKey(9))
+                .isInstanceOf(io.github.kongweiguang.livekit.rtc.LiveKitException.class)
+                .hasMessageContaining("No shared key");
+        assertThatThrownBy(() -> keyProvider.ratchetSharedKey(9))
+                .isInstanceOf(io.github.kongweiguang.livekit.rtc.LiveKitException.class)
+                .hasMessageContaining("No ratcheted shared key");
+        assertThatThrownBy(() -> keyProvider.exportKey("alice", 9))
+                .isInstanceOf(io.github.kongweiguang.livekit.rtc.LiveKitException.class)
+                .hasMessageContaining("No key found");
+        assertThatThrownBy(() -> keyProvider.ratchetKey("alice", 9))
+                .isInstanceOf(io.github.kongweiguang.livekit.rtc.LiveKitException.class)
+                .hasMessageContaining("No ratcheted key");
     }
 
     @Test

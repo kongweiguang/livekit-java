@@ -3,6 +3,8 @@
  */
 package io.github.kongweiguang.livekit.rtc.audio;
 
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -66,6 +68,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterEach;
@@ -119,7 +122,7 @@ class AudioStreamTest {
         fake.trackHandle(streamHandle);
         fake.trackHandle(frameHandle);
         LocalAudioTrack track = standaloneTrack(trackHandle);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
 
         byte[] pcm = AudioFrame.fromPcm16(new short[] {11, -22, 33}, 48_000, 1).pcmBytes();
         long address = 0x200000L;
@@ -180,7 +183,7 @@ class AudioStreamTest {
         fake.trackHandle(trackHandle);
         fake.trackHandle(streamHandle);
         LocalAudioTrack track = standaloneTrack(trackHandle);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
 
         long[] frameHandles = {8011L, 8012L, 8013L};
         long[] addresses = {0x210000L, 0x210100L, 0x210200L};
@@ -230,7 +233,7 @@ class AudioStreamTest {
         fake.preloadMemory(address,
                 AudioFrame.fromPcm16(new short[] {77}, 48_000, 1).pcmBytes());
         LocalAudioTrack track = standaloneTrack(trackHandle);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
         fake.requestHandler = request -> request.getMessageCase()
                 == FfiRequest.MessageCase.NEW_AUDIO_STREAM
                         ? newStreamResponse(streamHandle)
@@ -256,7 +259,7 @@ class AudioStreamTest {
         fake.trackHandle(trackHandle);
         fake.trackHandle(streamHandle);
         LocalAudioTrack track = standaloneTrack(trackHandle);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
 
         long[] frameHandles = {8031L, 8032L, 8033L, 8034L};
         long[] addresses = {0x230000L, 0x230100L, 0x230200L, 0x230300L};
@@ -320,7 +323,7 @@ class AudioStreamTest {
                         io.github.kongweiguang.livekit.rtc.participant.ParticipantState.JOINED,
                         io.github.kongweiguang.livekit.rtc.DisconnectReason.UNKNOWN),
                 participantHandle);
-        cleanup.add(participant::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeParticipantHandle(participant));
 
         fake.requestHandler = request -> switch (request.getMessageCase()) {
             case AUDIO_STREAM_FROM_PARTICIPANT -> FfiResponse.newBuilder()
@@ -447,7 +450,7 @@ class AudioStreamTest {
 
         AudioStream stream = AudioStream.fromTrack(track);
         cleanup.add(stream);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
         assertThat(stream.isEnded()).isFalse();
 
         room.close();
@@ -459,6 +462,60 @@ class AudioStreamTest {
         assertThat(fake.liveHandles).doesNotContain(roomHandle);
         assertThat(fake.liveHandles).isEmpty();
         assertThat(stream.isEnded()).isTrue();
+    }
+
+    @Test
+    void streamOpenedWhileTrackDetachesLosesRaceAndClosesNativeStream() throws Exception {
+        long trackHandle = 6005L;
+        long streamHandle = 7002L;
+        fake.trackHandle(trackHandle);
+        fake.trackHandle(streamHandle);
+        LocalAudioTrack track = standaloneTrack(trackHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
+
+        CountDownLatch requestStarted = new CountDownLatch(1);
+        CountDownLatch releaseRequest = new CountDownLatch(1);
+        fake.requestHook = request -> {
+            if (request.getMessageCase() == FfiRequest.MessageCase.NEW_AUDIO_STREAM) {
+                requestStarted.countDown();
+                try {
+                    if (!releaseRequest.await(5, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("open release timed out");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
+        };
+        fake.requestHandler = request -> request.getMessageCase()
+                == FfiRequest.MessageCase.NEW_AUDIO_STREAM
+                        ? newStreamResponse(streamHandle)
+                        : FfiResponse.getDefaultInstance();
+
+        AtomicReference<AudioStream> opened = new AtomicReference<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread opener = new Thread(() -> {
+            try {
+                opened.set(AudioStream.fromTrack(track));
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        }, "audio-stream-opener");
+        opener.start();
+        assertThat(requestStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        DomainInternals.detachTrackFromRoom(track);
+        releaseRequest.countDown();
+        opener.join(5_000);
+
+        assertThat(opener.isAlive()).isFalse();
+        assertThat(failure.get()).isNull();
+        assertThat(opened.get()).isNotNull();
+        assertThat(DomainInternals.trackAttachedRoom(track)).isNull();
+        assertThat(fake.liveHandles).doesNotContain(streamHandle);
+        assertThat(countDrops(streamHandle)).isEqualTo(1);
+        opened.get().close();
+        assertThat(countDrops(streamHandle)).isEqualTo(1);
     }
 
     @Test

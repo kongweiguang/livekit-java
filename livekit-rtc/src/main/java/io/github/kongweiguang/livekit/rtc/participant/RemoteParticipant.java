@@ -4,6 +4,7 @@
 package io.github.kongweiguang.livekit.rtc.participant;
 
 import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
 import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -15,6 +16,30 @@ import java.util.Objects;
  * {@code Room.remoteParticipants()}.
  */
 public final class RemoteParticipant extends Participant {
+
+    static {
+        DomainInternals.registerRemoteParticipantAccess(
+                new DomainInternals.RemoteParticipantAccess() {
+                    @Override
+                    public void putPublication(
+                            RemoteParticipant participant,
+                            RemoteTrackPublication publication) {
+                        participant.putPublicationInternal(publication);
+                    }
+
+                    @Override
+                    public RemoteTrackPublication removePublication(
+                            RemoteParticipant participant, String sid) {
+                        return participant.removePublicationInternal(sid);
+                    }
+
+                    @Override
+                    public RemoteTrackPublication getPublication(
+                            RemoteParticipant participant, String sid) {
+                        return participant.getPublicationInternal(sid);
+                    }
+                });
+    }
 
     private final Object publicationLock = new Object();
     private final Map<String, RemoteTrackPublication> publications = new LinkedHashMap<>();
@@ -30,8 +55,7 @@ public final class RemoteParticipant extends Participant {
         return publicationsView;
     }
 
-    /** Internal SDK plumbing: adds/replaces a remote publication by SID. */
-    public void putPublication(RemoteTrackPublication publication) {
+    private void putPublicationInternal(RemoteTrackPublication publication) {
         Objects.requireNonNull(publication, "publication");
         synchronized (publicationLock) {
             publications.put(publication.sid(), publication);
@@ -39,8 +63,7 @@ public final class RemoteParticipant extends Participant {
         }
     }
 
-    /** Internal SDK plumbing: removes a remote publication by SID. */
-    public RemoteTrackPublication removePublication(String sid) {
+    private RemoteTrackPublication removePublicationInternal(String sid) {
         synchronized (publicationLock) {
             RemoteTrackPublication removed = publications.remove(sid);
             if (removed != null) {
@@ -50,8 +73,7 @@ public final class RemoteParticipant extends Participant {
         }
     }
 
-    /** Internal SDK plumbing: looks up a remote publication by SID. */
-    public RemoteTrackPublication getPublication(String sid) {
+    private RemoteTrackPublication getPublicationInternal(String sid) {
         synchronized (publicationLock) {
             return publications.get(sid);
         }

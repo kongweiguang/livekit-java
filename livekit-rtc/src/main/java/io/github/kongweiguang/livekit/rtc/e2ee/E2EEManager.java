@@ -23,25 +23,34 @@ import java.util.Objects;
  * <p>The manager is created from the room's effective {@link E2EEOptions}
  * (when present, encryption starts enabled and a {@link KeyProvider} is
  * available). Enabling/disabling and frame-cryptor queries issue native
- * {@code E2eeRequest} messages against the current room handle.
+ * {@code E2eeRequest} messages against the session generation that created
+ * this manager; stale instances reject calls explicitly.
  */
 public final class E2EEManager {
 
     private final Room room;
     private final E2EEOptions options;
     private final KeyProvider keyProvider;
+    private final long sessionGeneration;
     private volatile boolean enabled;
 
     public E2EEManager(Room room, E2EEOptions options) {
         this.room = Objects.requireNonNull(room, "room");
         this.options = options;
+        this.sessionGeneration = RoomInternals.stateAccess(room).generation();
         this.enabled = options != null;
         this.keyProvider = options != null
-                ? new KeyProvider(room, options.keyProviderOptions())
+                ? new KeyProvider(room, options.keyProviderOptions(), sessionGeneration)
                 : null;
     }
 
+    private void requireActiveSession() {
+        RoomInternals.stateMachine(room).requireActiveSession(
+                sessionGeneration, "E2EE manager");
+    }
+
     public boolean isEnabled() {
+        requireActiveSession();
         return enabled;
     }
 
@@ -57,11 +66,13 @@ public final class E2EEManager {
 
     /** The key provider, or {@code null} when E2EE options were not configured. */
     public KeyProvider keyProvider() {
+        requireActiveSession();
         return keyProvider;
     }
 
     /** Effective E2EE options configured for the room, or {@code null}. */
     public E2EEOptions options() {
+        requireActiveSession();
         return options;
     }
 
@@ -84,12 +95,14 @@ public final class E2EEManager {
                     cryptor.getParticipantIdentity(),
                     cryptor.getTrackSid(),
                     cryptor.getKeyIndex(),
-                    cryptor.getEnabled()));
+                    cryptor.getEnabled(),
+                    sessionGeneration));
         }
         return List.copyOf(result);
     }
 
     private E2eeResponse send(E2eeRequest request) {
+        requireActiveSession();
         long roomHandle = RoomInternals.stateAccess(room).roomHandleId();
         if (roomHandle == 0L) {
             throw new LiveKitException("Room is not connected");

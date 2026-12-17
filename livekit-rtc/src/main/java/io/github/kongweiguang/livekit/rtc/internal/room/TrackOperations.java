@@ -15,11 +15,10 @@ import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
 import io.github.kongweiguang.livekit.rtc.track.VideoQuality;
 
 /**
- * Internal synchronous track/publication request helpers.
+ * Internal sync track/publication request helpers.
  *
- * <p>Kept in the internal package so public {@code track} classes never import
- * generated protobuf types. Every request borrows the handle through
- * {@code withNativeHandle} so a concurrent close cannot drop it mid-call.
+ * <p>All handle borrowing routes through {@link DomainInternals} so public
+ * track/publication types expose no lifecycle plumbing.
  */
 public final class TrackOperations {
 
@@ -27,8 +26,8 @@ public final class TrackOperations {
     }
 
     public static void muteLocalTrack(FfiRuntime runtime, LocalTrack track, boolean muted) {
-        FfiResponse response = track.withNativeHandle(handleId -> runtime.sendRequest(
-                FfiRequest.newBuilder()
+        FfiResponse response = DomainInternals.withTrackHandle(track, handleId ->
+                runtime.sendRequest(FfiRequest.newBuilder()
                         .setLocalTrackMute(LocalTrackMuteRequest.newBuilder()
                                 .setTrackHandle(handleId)
                                 .setMute(muted)
@@ -39,13 +38,13 @@ public final class TrackOperations {
                 && response.getMessageCase() == FfiResponse.MessageCase.LOCAL_TRACK_MUTE) {
             resulting = response.getLocalTrackMute().getMuted();
         }
-        track.updateMuted(resulting);
+        DomainInternals.updateTrackMuted(track, resulting);
     }
 
     public static void setRemoteTrackSubscribed(
             FfiRuntime runtime, RemoteTrackPublication publication, boolean subscribed) {
-        publication.withNativeHandle(handleId -> runtime.sendRequest(
-                FfiRequest.newBuilder()
+        DomainInternals.withPublicationHandle(publication, handleId ->
+                runtime.sendRequest(FfiRequest.newBuilder()
                         .setSetSubscribed(SetSubscribedRequest.newBuilder()
                                 .setSubscribe(subscribed)
                                 .setPublicationHandle(handleId)
@@ -55,8 +54,8 @@ public final class TrackOperations {
 
     public static void setRemoteTrackEnabled(
             FfiRuntime runtime, RemoteTrackPublication publication, boolean enabled) {
-        publication.withNativeHandle(handleId -> runtime.sendRequest(
-                FfiRequest.newBuilder()
+        DomainInternals.withPublicationHandle(publication, handleId ->
+                runtime.sendRequest(FfiRequest.newBuilder()
                         .setEnableRemoteTrackPublication(
                                 EnableRemoteTrackPublicationRequest.newBuilder()
                                         .setTrackPublicationHandle(handleId)
@@ -67,8 +66,8 @@ public final class TrackOperations {
 
     public static void setRemoteTrackQuality(
             FfiRuntime runtime, RemoteTrackPublication publication, VideoQuality quality) {
-        publication.withNativeHandle(handleId -> runtime.sendRequest(
-                FfiRequest.newBuilder()
+        DomainInternals.withPublicationHandle(publication, handleId ->
+                runtime.sendRequest(FfiRequest.newBuilder()
                         .setSetRemoteTrackPublicationQuality(
                                 SetRemoteTrackPublicationQualityRequest.newBuilder()
                                         .setTrackPublicationHandle(handleId)

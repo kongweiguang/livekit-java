@@ -8,7 +8,6 @@ import io.github.kongweiguang.livekit.rtc.DataStreamOptions;
 import io.github.kongweiguang.livekit.rtc.IceServer;
 import io.github.kongweiguang.livekit.rtc.IceTransportType;
 import io.github.kongweiguang.livekit.rtc.RoomOptions;
-import io.github.kongweiguang.livekit.rtc.RoomOptionsExtension;
 import io.github.kongweiguang.livekit.rtc.RtcConfiguration;
 import io.github.kongweiguang.livekit.rtc.SimulateScenarioKind;
 import io.github.kongweiguang.livekit.rtc.e2ee.E2EEOptions;
@@ -70,18 +69,9 @@ public final class RoomProtoMapping {
         }
 
         E2EEOptions encryption = options.encryption();
-        if (encryption == null) {
-            for (RoomOptionsExtension extension : options.extensions()) {
-                if (extension instanceof E2EEOptions e2ee) {
-                    encryption = e2ee;
-                    break;
-                }
-            }
-        }
         if (encryption != null) {
             builder.setEncryption(toProto(encryption));
         }
-        // Unknown RoomOptionsExtension markers are ignored safely.
         return builder.buildPartial();
     }
 

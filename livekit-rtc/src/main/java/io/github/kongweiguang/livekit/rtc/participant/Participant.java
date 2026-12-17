@@ -7,8 +7,9 @@ import io.github.kongweiguang.livekit.rtc.DisconnectReason;
 import io.github.kongweiguang.livekit.rtc.Room;
 import io.github.kongweiguang.livekit.rtc.internal.audio.AudioInternals;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
-import io.github.kongweiguang.livekit.rtc.internal.video.VideoInternals;
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
+import io.github.kongweiguang.livekit.rtc.internal.video.VideoInternals;
 import io.github.kongweiguang.livekit.rtc.track.TrackPublication;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -33,8 +34,7 @@ public abstract class Participant {
             @Override
             public io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime runtime(
                     Participant participant) {
-                return io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals.runtime(
-                        participant.room);
+                return RoomInternals.runtime(participant.room);
             }
 
             @Override
@@ -51,8 +51,7 @@ public abstract class Participant {
             @Override
             public io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime runtime(
                     Participant participant) {
-                return io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals.runtime(
-                        participant.room);
+                return RoomInternals.runtime(participant.room);
             }
 
             @Override
@@ -65,10 +64,65 @@ public abstract class Participant {
                 return participant.room;
             }
         });
+        DomainInternals.registerParticipantAccess(new DomainInternals.ParticipantAccess() {
+            @Override
+            public io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime runtime(
+                    Participant participant) {
+                return RoomInternals.runtime(participant.room);
+            }
+
+            @Override
+            public <T> T withNativeHandle(Participant participant, LongFunction<T> action) {
+                return participant.handle.withBorrow(action);
+            }
+
+            @Override
+            public void closeNativeHandle(Participant participant) {
+                participant.handle.close();
+            }
+
+            @Override
+            public void updateMetadata(Participant participant, String metadata) {
+                participant.applyMetadata(metadata);
+            }
+
+            @Override
+            public void updateName(Participant participant, String name) {
+                participant.applyName(name);
+            }
+
+            @Override
+            public void updateAttributes(
+                    Participant participant, Map<String, String> attributes) {
+                participant.applyAttributes(attributes);
+            }
+
+            @Override
+            public void updateState(Participant participant, ParticipantState state) {
+                participant.applyState(state);
+            }
+
+            @Override
+            public void updateDisconnectReason(
+                    Participant participant, DisconnectReason reason) {
+                participant.applyDisconnectReason(reason);
+            }
+
+            @Override
+            public void updateConnectionQuality(
+                    Participant participant, ConnectionQuality quality) {
+                participant.applyConnectionQuality(quality);
+            }
+
+            @Override
+            public void applyInfo(Participant participant, ParticipantSnapshot snapshot) {
+                participant.applySnapshot(snapshot);
+            }
+        });
     }
 
-    private final Room room;
-    private final FfiHandle handle;
+    final Room room;
+    final FfiHandle handle;
     private volatile String sid;
     private volatile String name;
     private volatile String identity;
@@ -141,53 +195,37 @@ public abstract class Participant {
     /** Unmodifiable publication map keyed by track/publication SID. */
     public abstract Map<String, ? extends TrackPublication> trackPublications();
 
-    /**
-     * Internal SDK plumbing: borrows the participant handle for a native
-     * request so a concurrent close cannot drop it mid-call.
-     */
-    public <T> T withNativeHandle(LongFunction<T> action) {
+    <T> T borrowHandle(LongFunction<T> action) {
         return handle.withBorrow(Objects.requireNonNull(action, "action"));
     }
 
-    /** Internal SDK plumbing: drops the owned native participant handle once. */
-    public void closeNativeHandle() {
-        handle.close();
-    }
-
-    /** Internal SDK plumbing: applies a metadata change from a room event. */
-    public void updateMetadata(String newMetadata) {
+    private void applyMetadata(String newMetadata) {
         this.metadata = newMetadata == null ? "" : newMetadata;
     }
 
-    /** Internal SDK plumbing: applies a name change from a room event. */
-    public void updateName(String newName) {
+    private void applyName(String newName) {
         this.name = newName == null ? "" : newName;
     }
 
-    /** Internal SDK plumbing: replaces attributes with a full immutable map. */
-    public void updateAttributes(Map<String, String> newAttributes) {
+    private void applyAttributes(Map<String, String> newAttributes) {
         this.attributes = newAttributes == null
                 ? Map.of()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(newAttributes));
     }
 
-    /** Internal SDK plumbing: applies a participant state change. */
-    public void updateState(ParticipantState newState) {
+    private void applyState(ParticipantState newState) {
         this.state = newState == null ? ParticipantState.JOINED : newState;
     }
 
-    /** Internal SDK plumbing: records the disconnect reason on participant removal. */
-    public void updateDisconnectReason(DisconnectReason reason) {
+    private void applyDisconnectReason(DisconnectReason reason) {
         this.disconnectReason = reason == null ? DisconnectReason.UNKNOWN : reason;
     }
 
-    /** Internal SDK plumbing: applies a connection-quality report. */
-    public void updateConnectionQuality(ConnectionQuality quality) {
+    private void applyConnectionQuality(ConnectionQuality quality) {
         this.connectionQuality = quality == null ? ConnectionQuality.UNKNOWN : quality;
     }
 
-    /** Internal SDK plumbing: applies a full info snapshot from participants_updated. */
-    public void applyInfo(ParticipantSnapshot snapshot) {
+    private void applySnapshot(ParticipantSnapshot snapshot) {
         Objects.requireNonNull(snapshot, "snapshot");
         this.sid = snapshot.sid();
         this.name = snapshot.name();

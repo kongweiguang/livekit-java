@@ -18,6 +18,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.FfiResponse;
 import io.github.kongweiguang.livekit.rtc.internal.proto.NewAudioStreamRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedAudioFrameBuffer;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.MediaStreamQueue;
@@ -108,8 +109,11 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
                         state::handleEvent,
                         state::handleTerminalFailure));
         AudioStream stream = adopt(runtime, opened, state.queue(), track, processor, autoClose);
-        AudioInternals.registerTrackStream(track, stream);
-        stream.registerRoomResource(track.attachedRoom());
+        if (!AudioInternals.registerTrackStream(track, stream)) {
+            stream.close();
+            return stream;
+        }
+        stream.registerRoomResource(DomainInternals.trackAttachedRoom(track));
         if (processor != null) {
             stream.bindProcessorToTrack(track);
         }
@@ -376,7 +380,8 @@ public final class AudioStream implements AutoCloseable, Iterable<AudioFrameEven
      */
     private void bindProcessorToTrack(Track attachedTrack) {
         try {
-            this.processorContextRegistration = attachedTrack.addRoomContextListener(
+            this.processorContextRegistration = DomainInternals.addTrackRoomContextListener(
+                    attachedTrack,
                     new Track.RoomContextListener() {
                         @Override
                         public void onRoomContextChanged(Room room) {

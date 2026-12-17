@@ -3,6 +3,8 @@
  */
 package io.github.kongweiguang.livekit.rtc.video;
 
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -277,7 +279,7 @@ class EncodedVideoSourceTest {
                         : FfiResponse.getDefaultInstance();
 
         LocalVideoTrack track = LocalVideoTrack.createVideoTrack("encoded-video", source);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
         var createRequest = fake.lastRequest(FfiRequest.MessageCase.CREATE_VIDEO_TRACK)
                 .getCreateVideoTrack();
         assertThat(createRequest.getName()).isEqualTo("encoded-video");

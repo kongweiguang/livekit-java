@@ -31,6 +31,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.PublishTranscriptionReq
 import io.github.kongweiguang.livekit.rtc.internal.proto.StreamSendFileRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.StreamSendTextRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.TextStreamOpened;
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
 import java.net.URLConnection;
@@ -195,34 +196,28 @@ public final class RoomDataStreams {
         FfiRuntime runtime = state.runtime();
         String sender = effective.senderIdentity() != null
                 ? effective.senderIdentity() : local.identity();
-        CompletableFuture<FfiEvent> pending;
+        CompletableFuture<TextStreamInfo> caller = new CompletableFuture<>();
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> FfiRequest.newBuilder()
-                            .setSendText(StreamSendTextRequest.newBuilder()
-                                    .setLocalParticipantHandle(localHandle)
-                                    .setOptions(DataStreamProtoMapping.sendTextOptions(
-                                            effectiveTopic, effective, sender))
-                                    .setText(text)
-                                    .setRequestAsyncId(asyncId)
-                                    .buildPartial())
-                            .buildPartial(),
-                    FfiEvent.MessageCase.SEND_TEXT,
-                    response -> response.getSendText().getAsyncId(),
-                    event -> event,
-                    event -> runtime.dropOwnedHandles(event)));
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> FfiRequest.newBuilder()
+                                .setSendText(StreamSendTextRequest.newBuilder()
+                                        .setLocalParticipantHandle(localHandle)
+                                        .setOptions(DataStreamProtoMapping.sendTextOptions(
+                                                effectiveTopic, effective, sender))
+                                        .setText(text)
+                                        .setRequestAsyncId(asyncId)
+                                        .buildPartial())
+                                .buildPartial(),
+                        FfiEvent.MessageCase.SEND_TEXT,
+                        response -> response.getSendText().getAsyncId(),
+                        (event, error) -> completeSendText(caller, generation, event, error));
+                return null;
+            });
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(new StreamException(
                     "Failed to send text stream: " + messageOf(t), t));
         }
-        CompletableFuture<TextStreamInfo> caller = new CompletableFuture<>();
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completeSendText(caller, generation, event, error)));
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -231,26 +226,32 @@ public final class RoomDataStreams {
             long generation,
             FfiEvent event,
             Throwable error) {
-        if (error instanceof CancellationException || caller.isCancelled()) {
+        if (caller.isCancelled()) {
             return;
         }
         if (error != null) {
-            caller.completeExceptionally(new StreamException(
-                    "Failed to send text stream: " + messageOf(unwrap(error)), unwrap(error)));
+            Throwable cause = unwrap(error);
+            state.completeOffLaneExceptionally(caller, new StreamException(
+                    "Failed to send text stream: " + messageOf(cause), cause));
             return;
         }
         if (!isActive(generation)) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException("Room session closed while sending text stream"));
+            return;
+        }
+        if (event == null) {
+            state.completeOffLaneExceptionally(caller,
+                    new StreamException("Failed to send text stream: missing callback"));
             return;
         }
         var callback = event.getSendText();
         if (callback.hasError()) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException(callback.getError().getDescription()));
             return;
         }
-        caller.complete(DataStreamProtoMapping.textInfo(callback.getInfo()));
+        state.completeOffLane(caller, DataStreamProtoMapping.textInfo(callback.getInfo()));
     }
 
     public CompletableFuture<ByteStreamInfo> sendFile(
@@ -275,35 +276,29 @@ public final class RoomDataStreams {
         long generation = state.generation();
         FfiRuntime runtime = state.runtime();
         String requestPath = filePath.toAbsolutePath().toString();
-        CompletableFuture<FfiEvent> pending;
+        CompletableFuture<ByteStreamInfo> caller = new CompletableFuture<>();
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> FfiRequest.newBuilder()
-                            .setSendFile(StreamSendFileRequest.newBuilder()
-                                    .setLocalParticipantHandle(localHandle)
-                                    .setOptions(DataStreamProtoMapping.sendFileOptions(
-                                            fileName, resolvedMime, effectiveTopic, effective,
-                                            sender))
-                                    .setFilePath(requestPath)
-                                    .setRequestAsyncId(asyncId)
-                                    .buildPartial())
-                            .buildPartial(),
-                    FfiEvent.MessageCase.SEND_FILE,
-                    response -> response.getSendFile().getAsyncId(),
-                    event -> event,
-                    event -> runtime.dropOwnedHandles(event)));
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> FfiRequest.newBuilder()
+                                .setSendFile(StreamSendFileRequest.newBuilder()
+                                        .setLocalParticipantHandle(localHandle)
+                                        .setOptions(DataStreamProtoMapping.sendFileOptions(
+                                                fileName, resolvedMime, effectiveTopic, effective,
+                                                sender))
+                                        .setFilePath(requestPath)
+                                        .setRequestAsyncId(asyncId)
+                                        .buildPartial())
+                                .buildPartial(),
+                        FfiEvent.MessageCase.SEND_FILE,
+                        response -> response.getSendFile().getAsyncId(),
+                        (event, error) -> completeSendFile(caller, generation, event, error));
+                return null;
+            });
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(new StreamException(
                     "Failed to send file stream: " + messageOf(t), t));
         }
-        CompletableFuture<ByteStreamInfo> caller = new CompletableFuture<>();
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completeSendFile(caller, generation, event, error)));
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -312,27 +307,32 @@ public final class RoomDataStreams {
             long generation,
             FfiEvent event,
             Throwable error) {
-        if (error instanceof CancellationException || caller.isCancelled()) {
+        if (caller.isCancelled()) {
             return;
         }
         if (error != null) {
             Throwable cause = unwrap(error);
-            caller.completeExceptionally(new StreamException(
+            state.completeOffLaneExceptionally(caller, new StreamException(
                     "Failed to send file stream: " + messageOf(cause), cause));
             return;
         }
         if (!isActive(generation)) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException("Room session closed while sending file stream"));
+            return;
+        }
+        if (event == null) {
+            state.completeOffLaneExceptionally(caller,
+                    new StreamException("Failed to send file stream: missing callback"));
             return;
         }
         var callback = event.getSendFile();
         if (callback.hasError()) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException(callback.getError().getDescription()));
             return;
         }
-        caller.complete(DataStreamProtoMapping.byteInfo(callback.getInfo()));
+        state.completeOffLane(caller, DataStreamProtoMapping.byteInfo(callback.getInfo()));
     }
 
     // ------------------------------------------------------------------
@@ -352,35 +352,30 @@ public final class RoomDataStreams {
         FfiRuntime runtime = state.runtime();
         String sender = effective.senderIdentity() != null
                 ? effective.senderIdentity() : local.identity();
-        CompletableFuture<FfiEvent> pending;
+        CompletableFuture<TextStreamWriter> caller = new CompletableFuture<>();
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> FfiRequest.newBuilder()
-                            .setTextStreamOpen(
-                                    io.github.kongweiguang.livekit.rtc.internal.proto
-                                            .TextStreamOpenRequest.newBuilder()
-                                            .setLocalParticipantHandle(localHandle)
-                                            .setOptions(DataStreamProtoMapping.streamTextOptions(
-                                                    effectiveTopic, effective, sender))
-                                            .setRequestAsyncId(asyncId)
-                                            .buildPartial())
-                            .buildPartial(),
-                    FfiEvent.MessageCase.TEXT_STREAM_OPEN,
-                    response -> response.getTextStreamOpen().getAsyncId(),
-                    event -> event,
-                    event -> runtime.dropOwnedHandles(event)));
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> FfiRequest.newBuilder()
+                                .setTextStreamOpen(
+                                        io.github.kongweiguang.livekit.rtc.internal.proto
+                                                .TextStreamOpenRequest.newBuilder()
+                                                .setLocalParticipantHandle(localHandle)
+                                                .setOptions(DataStreamProtoMapping.streamTextOptions(
+                                                        effectiveTopic, effective, sender))
+                                                .setRequestAsyncId(asyncId)
+                                                .buildPartial())
+                                .buildPartial(),
+                        FfiEvent.MessageCase.TEXT_STREAM_OPEN,
+                        response -> response.getTextStreamOpen().getAsyncId(),
+                        (event, error) -> completeStreamText(
+                                caller, generation, effective, event, error));
+                return null;
+            });
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(new StreamException(
                     "Failed to open text stream: " + messageOf(t), t));
         }
-        CompletableFuture<TextStreamWriter> caller = new CompletableFuture<>();
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completeStreamText(caller, generation, effective, event, error)));
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -390,9 +385,6 @@ public final class RoomDataStreams {
             StreamTextOptions options,
             FfiEvent event,
             Throwable error) {
-        if (error instanceof CancellationException) {
-            return;
-        }
         if (caller.isCancelled()) {
             if (event != null) {
                 state.runtime().dropOwnedHandles(event);
@@ -401,30 +393,35 @@ public final class RoomDataStreams {
         }
         if (error != null) {
             Throwable cause = unwrap(error);
-            caller.completeExceptionally(new StreamException(
+            state.completeOffLaneExceptionally(caller, new StreamException(
                     "Failed to open text stream: " + messageOf(cause), cause));
             return;
         }
         if (!isActive(generation)) {
             state.runtime().dropOwnedHandles(event);
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException("Room session closed while opening text stream"));
+            return;
+        }
+        if (event == null) {
+            state.completeOffLaneExceptionally(caller,
+                    new StreamException("Failed to open text stream: missing callback"));
             return;
         }
         var callback = event.getTextStreamOpen();
         if (callback.hasError()) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException(callback.getError().getDescription()));
             return;
         }
         if (!callback.hasWriter()) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException("Text stream open callback had no writer"));
             return;
         }
         long handleId = callback.getWriter().getHandle().getId();
         if (handleId == 0L) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException("Text stream open callback had an invalid handle"));
             return;
         }
@@ -441,12 +438,16 @@ public final class RoomDataStreams {
                 writer.close();
                 return;
             }
-            if (!caller.complete(writer)) {
-                writer.close();
-            }
+            state.runtime().runOnApplicationExecutor(() -> {
+                if (caller.isCancelled()) {
+                    writer.close();
+                } else if (!caller.complete(writer)) {
+                    writer.close();
+                }
+            });
         } catch (Throwable t) {
             LOGGER.warn("Failed to adopt opened text stream writer", t);
-            caller.completeExceptionally(new StreamException(
+            state.completeOffLaneExceptionally(caller, new StreamException(
                     "Failed to adopt opened text stream writer", t));
         }
     }
@@ -465,35 +466,30 @@ public final class RoomDataStreams {
         FfiRuntime runtime = state.runtime();
         String sender = effective.senderIdentity() != null
                 ? effective.senderIdentity() : local.identity();
-        CompletableFuture<FfiEvent> pending;
+        CompletableFuture<ByteStreamWriter> caller = new CompletableFuture<>();
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> FfiRequest.newBuilder()
-                            .setByteStreamOpen(
-                                    io.github.kongweiguang.livekit.rtc.internal.proto
-                                            .ByteStreamOpenRequest.newBuilder()
-                                            .setLocalParticipantHandle(localHandle)
-                                            .setOptions(DataStreamProtoMapping.streamBytesOptions(
-                                                    name, effectiveTopic, effective, sender))
-                                            .setRequestAsyncId(asyncId)
-                                            .buildPartial())
-                            .buildPartial(),
-                    FfiEvent.MessageCase.BYTE_STREAM_OPEN,
-                    response -> response.getByteStreamOpen().getAsyncId(),
-                    event -> event,
-                    event -> runtime.dropOwnedHandles(event)));
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> FfiRequest.newBuilder()
+                                .setByteStreamOpen(
+                                        io.github.kongweiguang.livekit.rtc.internal.proto
+                                                .ByteStreamOpenRequest.newBuilder()
+                                                .setLocalParticipantHandle(localHandle)
+                                                .setOptions(DataStreamProtoMapping.streamBytesOptions(
+                                                        name, effectiveTopic, effective, sender))
+                                                .setRequestAsyncId(asyncId)
+                                                .buildPartial())
+                                .buildPartial(),
+                        FfiEvent.MessageCase.BYTE_STREAM_OPEN,
+                        response -> response.getByteStreamOpen().getAsyncId(),
+                        (event, error) -> completeStreamBytes(
+                                caller, generation, event, error));
+                return null;
+            });
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(new StreamException(
                     "Failed to open byte stream: " + messageOf(t), t));
         }
-        CompletableFuture<ByteStreamWriter> caller = new CompletableFuture<>();
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completeStreamBytes(caller, generation, event, error)));
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -502,9 +498,6 @@ public final class RoomDataStreams {
             long generation,
             FfiEvent event,
             Throwable error) {
-        if (error instanceof CancellationException) {
-            return;
-        }
         if (caller.isCancelled()) {
             if (event != null) {
                 state.runtime().dropOwnedHandles(event);
@@ -513,30 +506,35 @@ public final class RoomDataStreams {
         }
         if (error != null) {
             Throwable cause = unwrap(error);
-            caller.completeExceptionally(new StreamException(
+            state.completeOffLaneExceptionally(caller, new StreamException(
                     "Failed to open byte stream: " + messageOf(cause), cause));
             return;
         }
         if (!isActive(generation)) {
             state.runtime().dropOwnedHandles(event);
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException("Room session closed while opening byte stream"));
+            return;
+        }
+        if (event == null) {
+            state.completeOffLaneExceptionally(caller,
+                    new StreamException("Failed to open byte stream: missing callback"));
             return;
         }
         var callback = event.getByteStreamOpen();
         if (callback.hasError()) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException(callback.getError().getDescription()));
             return;
         }
         if (!callback.hasWriter()) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException("Byte stream open callback had no writer"));
             return;
         }
         long handleId = callback.getWriter().getHandle().getId();
         if (handleId == 0L) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new StreamException("Byte stream open callback had an invalid handle"));
             return;
         }
@@ -548,12 +546,16 @@ public final class RoomDataStreams {
                 writer.close();
                 return;
             }
-            if (!caller.complete(writer)) {
-                writer.close();
-            }
+            state.runtime().runOnApplicationExecutor(() -> {
+                if (caller.isCancelled()) {
+                    writer.close();
+                } else if (!caller.complete(writer)) {
+                    writer.close();
+                }
+            });
         } catch (Throwable t) {
             LOGGER.warn("Failed to adopt opened byte stream writer", t);
-            caller.completeExceptionally(new StreamException(
+            state.completeOffLaneExceptionally(caller, new StreamException(
                     "Failed to adopt opened byte stream writer", t));
         }
     }
@@ -570,41 +572,38 @@ public final class RoomDataStreams {
         }
         long generation = state.generation();
         FfiRuntime runtime = state.runtime();
-        CompletableFuture<FfiEvent> pending;
+        CompletableFuture<Void> caller = new CompletableFuture<>();
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> FfiRequest.newBuilder()
-                            .setPublishTranscription(PublishTranscriptionRequest.newBuilder()
-                                    .setLocalParticipantHandle(localHandle)
-                                    .setParticipantIdentity(transcription.participantIdentity())
-                                    .setTrackId(transcription.trackSid())
-                                    .addAllSegments(DataStreamProtoMapping.transcriptionSegments(
-                                            transcription.segments()))
-                                    .setRequestAsyncId(asyncId)
-                                    .buildPartial())
-                            .buildPartial(),
-                    FfiEvent.MessageCase.PUBLISH_TRANSCRIPTION,
-                    response -> response.getPublishTranscription().getAsyncId(),
-                    event -> event,
-                    event -> runtime.dropOwnedHandles(event)));
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> FfiRequest.newBuilder()
+                                .setPublishTranscription(PublishTranscriptionRequest.newBuilder()
+                                        .setLocalParticipantHandle(localHandle)
+                                        .setParticipantIdentity(
+                                                transcription.participantIdentity())
+                                        .setTrackId(transcription.trackSid())
+                                        .addAllSegments(DataStreamProtoMapping
+                                                .transcriptionSegments(
+                                                        transcription.segments()))
+                                        .setRequestAsyncId(asyncId)
+                                        .buildPartial())
+                                .buildPartial(),
+                        FfiEvent.MessageCase.PUBLISH_TRANSCRIPTION,
+                        response -> response.getPublishTranscription().getAsyncId(),
+                        (event, error) -> completeVoidRequest(
+                                caller, generation, "publish transcription", event, error,
+                                e -> {
+                                    PublishTranscriptionCallback callback =
+                                            e.getPublishTranscription();
+                                    return callback.hasError() && !callback.getError().isEmpty()
+                                            ? callback.getError() : null;
+                                }));
+                return null;
+            });
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(new LiveKitException(
                     "Failed to publish transcription: " + messageOf(t), t));
         }
-        CompletableFuture<Void> caller = new CompletableFuture<>();
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completeVoidRequest(caller, generation, "publish transcription",
-                        event, error, e -> {
-                            PublishTranscriptionCallback callback =
-                                    e.getPublishTranscription();
-                            return callback.hasError() && !callback.getError().isEmpty()
-                                    ? callback.getError() : null;
-                        })));
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -620,38 +619,33 @@ public final class RoomDataStreams {
         }
         long generation = state.generation();
         FfiRuntime runtime = state.runtime();
-        CompletableFuture<FfiEvent> pending;
+        CompletableFuture<Void> caller = new CompletableFuture<>();
         try {
-            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
-                    asyncId -> FfiRequest.newBuilder()
-                            .setPublishSipDtmf(PublishSipDtmfRequest.newBuilder()
-                                    .setLocalParticipantHandle(localHandle)
-                                    .setCode(code)
-                                    .setDigit(digit)
-                                    .setRequestAsyncId(asyncId)
-                                    .buildPartial())
-                            .buildPartial(),
-                    FfiEvent.MessageCase.PUBLISH_SIP_DTMF,
-                    response -> response.getPublishSipDtmf().getAsyncId(),
-                    event -> event,
-                    event -> runtime.dropOwnedHandles(event)));
+            DomainInternals.withLocalParticipantHandle(local, localHandle -> {
+                state.sendOrderedRequest(
+                        asyncId -> FfiRequest.newBuilder()
+                                .setPublishSipDtmf(PublishSipDtmfRequest.newBuilder()
+                                        .setLocalParticipantHandle(localHandle)
+                                        .setCode(code)
+                                        .setDigit(digit)
+                                        .setRequestAsyncId(asyncId)
+                                        .buildPartial())
+                                .buildPartial(),
+                        FfiEvent.MessageCase.PUBLISH_SIP_DTMF,
+                        response -> response.getPublishSipDtmf().getAsyncId(),
+                        (event, error) -> completeVoidRequest(
+                                caller, generation, "publish DTMF", event, error,
+                                e -> {
+                                    PublishSipDtmfCallback callback = e.getPublishSipDtmf();
+                                    return callback.hasError() && !callback.getError().isEmpty()
+                                            ? callback.getError() : null;
+                                }));
+                return null;
+            });
         } catch (Throwable t) {
             return CompletableFuture.failedFuture(new LiveKitException(
                     "Failed to publish DTMF: " + messageOf(t), t));
         }
-        CompletableFuture<Void> caller = new CompletableFuture<>();
-        pending.whenComplete((event, error) -> state.executeOnLane(
-                () -> completeVoidRequest(caller, generation, "publish DTMF", event, error,
-                        e -> {
-                            PublishSipDtmfCallback callback = e.getPublishSipDtmf();
-                            return callback.hasError() && !callback.getError().isEmpty()
-                                    ? callback.getError() : null;
-                        })));
-        caller.whenComplete((ignored, error) -> {
-            if (caller.isCancelled()) {
-                pending.cancel(false);
-            }
-        });
         return caller;
     }
 
@@ -662,27 +656,32 @@ public final class RoomDataStreams {
             FfiEvent event,
             Throwable error,
             Function<FfiEvent, String> errorExtractor) {
-        if (error instanceof CancellationException || caller.isCancelled()) {
+        if (caller.isCancelled()) {
             return;
         }
         if (error != null) {
             Throwable cause = unwrap(error);
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new LiveKitException("Failed to " + action + ": " + messageOf(cause), cause));
             return;
         }
         if (!isActive(generation)) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new LiveKitException("Room session closed while attempting to " + action));
+            return;
+        }
+        if (event == null) {
+            state.completeOffLaneExceptionally(caller,
+                    new LiveKitException("Failed to " + action + ": missing callback"));
             return;
         }
         String remoteError = errorExtractor.apply(event);
         if (remoteError != null) {
-            caller.completeExceptionally(
+            state.completeOffLaneExceptionally(caller,
                     new LiveKitException("Failed to " + action + ": " + remoteError));
             return;
         }
-        caller.complete(null);
+        state.completeOffLane(caller, null);
     }
 
     // ------------------------------------------------------------------

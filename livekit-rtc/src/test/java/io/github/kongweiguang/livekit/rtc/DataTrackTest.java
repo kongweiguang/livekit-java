@@ -20,6 +20,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackStreamEvent;
 import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackStreamFrameReceived;
 import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackStreamReadResponse;
 import io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackUnpublished;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DisconnectReason;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiEvent;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiResponse;
@@ -32,6 +33,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.LocalDataTrackUnpublish
 import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedDataTrackStream;
 import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedLocalDataTrack;
 import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedRemoteDataTrack;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantDisconnected;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataTrackCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataTrackRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.RemoteDataTrackIsPublishedResponse;
@@ -40,6 +42,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackError
 import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackErrorCode;
 import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.SubscribeDataTrackResponse;
+import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -392,6 +395,126 @@ class DataTrackTest {
         assertThat(fake.liveHandles).isEmpty();
         assertThat(fake.unexpectedDrops).isEmpty();
         assertThat(fake.allDrops).doesNotHaveDuplicates();
+    }
+
+    @Test
+    void cancelledPublishDataTrackCompensatesLateSuccessAndReleasesHandle() throws Exception {
+        room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
+        int resourcesBefore = RoomInternals.stateAccess(room).resources().size();
+        CompletableFuture<LocalDataTrack> future =
+                room.localParticipant().publishDataTrack("cancelled-data");
+        PublishDataTrackRequest publish = Phase5TestSupport
+                .lastRequest(fake, FfiRequest.MessageCase.PUBLISH_DATA_TRACK)
+                .getPublishDataTrack();
+        assertThat(future.cancel(true)).isTrue();
+
+        long trackHandle = 5450L;
+        fake.trackHandle(trackHandle);
+        fake.emit(FfiEvent.newBuilder()
+                .setPublishDataTrack(PublishDataTrackCallback.newBuilder()
+                        .setAsyncId(publish.getRequestAsyncId())
+                        .setTrack(OwnedLocalDataTrack.newBuilder()
+                                .setHandle(Phase5TestSupport.handle(trackHandle))
+                                .setInfo(protoInfo("sid-cancelled-data", "cancelled-data", false))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("compensating data track unpublish",
+                () -> fake.requestCount(FfiRequest.MessageCase.LOCAL_DATA_TRACK_UNPUBLISH) == 1);
+        Phase5TestSupport.awaitCondition("cancelled data track handle dropped",
+                () -> !fake.liveHandles.contains(trackHandle));
+        assertThat(Phase5TestSupport.lastRequest(
+                fake, FfiRequest.MessageCase.LOCAL_DATA_TRACK_UNPUBLISH)
+                .getLocalDataTrackUnpublish().getTrackHandle()).isEqualTo(trackHandle);
+        assertThat(fake.dropsFor(trackHandle)).isEqualTo(1);
+        assertThat(fake.allDrops).doesNotHaveDuplicates();
+        assertThat(RoomInternals.stateAccess(room).resources().size()).isEqualTo(resourcesBefore);
+    }
+
+    @Test
+    void manualCloseUnregistersLocalDataTrackAndDataTrackStream() throws Exception {
+        room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
+        int baseline = RoomInternals.stateAccess(room).resources().size();
+
+        long localTrackHandle = 5460L;
+        fake.trackHandle(localTrackHandle);
+        CompletableFuture<LocalDataTrack> future =
+                room.localParticipant().publishDataTrack("manual-close");
+        PublishDataTrackRequest publish = Phase5TestSupport
+                .lastRequest(fake, FfiRequest.MessageCase.PUBLISH_DATA_TRACK)
+                .getPublishDataTrack();
+        fake.emit(FfiEvent.newBuilder()
+                .setPublishDataTrack(PublishDataTrackCallback.newBuilder()
+                        .setAsyncId(publish.getRequestAsyncId())
+                        .setTrack(OwnedLocalDataTrack.newBuilder()
+                                .setHandle(Phase5TestSupport.handle(localTrackHandle))
+                                .setInfo(protoInfo("sid-manual-local", "manual-close", false))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        LocalDataTrack localTrack = future.get(5, TimeUnit.SECONDS);
+        assertThat(RoomInternals.stateAccess(room).resources().size()).isEqualTo(baseline + 1);
+        localTrack.close();
+        assertThat(RoomInternals.stateAccess(room).resources().size()).isEqualTo(baseline);
+        assertThat(fake.liveHandles).doesNotContain(localTrackHandle);
+
+        long remoteTrackHandle = 5461L;
+        fake.trackHandle(remoteTrackHandle);
+        RemoteDataTrack remoteTrack = new RemoteDataTrack(
+                room,
+                remoteTrackHandle,
+                new DataTrackInfo("sid-manual-remote", "manual-remote", false),
+                "remote");
+        assertThat(RoomInternals.stateAccess(room).resources().size()).isEqualTo(baseline + 1);
+        long streamHandle = 5462L;
+        nextStreamHandle = streamHandle;
+        DataTrackStream stream = remoteTrack.subscribe();
+        assertThat(RoomInternals.stateAccess(room).resources().size()).isEqualTo(baseline + 2);
+        stream.close();
+        assertThat(RoomInternals.stateAccess(room).resources().size()).isEqualTo(baseline + 1);
+        assertThat(fake.liveHandles).doesNotContain(streamHandle);
+        remoteTrack.close();
+        assertThat(RoomInternals.stateAccess(room).resources().size()).isEqualTo(baseline);
+        assertThat(fake.liveHandles).doesNotContain(remoteTrackHandle);
+    }
+
+    @Test
+    void remoteParticipantDisconnectCleansRemoteDataTracks() throws Exception {
+        room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
+        List<RemoteDataTrack> publishedTracks = new CopyOnWriteArrayList<>();
+        List<String> unpublished = new CopyOnWriteArrayList<>();
+        room.onDataTrackPublished(publishedTracks::add);
+        room.onDataTrackUnpublished(unpublished::add);
+        Phase5TestSupport.emitRemoteParticipant(fake, ROOM_HANDLE, 5480L, "remote");
+        int baseline = RoomInternals.stateAccess(room).resources().size();
+
+        long trackHandle = 5490L;
+        fake.trackHandle(trackHandle);
+        fake.emitRoomEvent(ROOM_HANDLE, RoomEvent.newBuilder()
+                .setDataTrackPublished(DataTrackPublished.newBuilder()
+                        .setTrack(OwnedRemoteDataTrack.newBuilder()
+                                .setHandle(Phase5TestSupport.handle(trackHandle))
+                                .setInfo(protoInfo("sid-disconnect-track", "sensors", false))
+                                .setPublisherIdentity("remote")
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("remote data track published",
+                () -> publishedTracks.size() == 1);
+        assertThat(fake.liveHandles).contains(trackHandle);
+
+        fake.emitRoomEvent(ROOM_HANDLE, RoomEvent.newBuilder()
+                .setParticipantDisconnected(ParticipantDisconnected.newBuilder()
+                        .setParticipantIdentity("remote")
+                        .setDisconnectReason(DisconnectReason.PARTICIPANT_REMOVED)
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("remote data track cleaned on disconnect",
+                () -> unpublished.contains("sid-disconnect-track")
+                        && !fake.liveHandles.contains(trackHandle));
+        assertThat(room.remoteParticipants()).isEmpty();
+        assertThat(fake.dropsFor(trackHandle)).isEqualTo(1);
+        assertThat(RoomInternals.stateAccess(room).resources().size()).isEqualTo(baseline);
     }
 
     private static io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackInfo protoInfo(

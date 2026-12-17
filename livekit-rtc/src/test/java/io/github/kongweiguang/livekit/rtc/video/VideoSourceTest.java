@@ -3,6 +3,8 @@
  */
 package io.github.kongweiguang.livekit.rtc.video;
 
+import io.github.kongweiguang.livekit.rtc.internal.room.DomainInternals;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -258,7 +260,7 @@ class VideoSourceTest {
         cleanup.add(source);
 
         LocalVideoTrack track = LocalVideoTrack.createVideoTrack("camera", source);
-        cleanup.add(track::closeNativeHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
         var createRequest = fake.lastRequest(FfiRequest.MessageCase.CREATE_VIDEO_TRACK)
                 .getCreateVideoTrack();
         assertThat(createRequest.getName()).isEqualTo("camera");
@@ -267,7 +269,7 @@ class VideoSourceTest {
         assertThat(track.name()).isEqualTo("camera");
         assertThat(fake.liveHandles).contains(trackHandle, SOURCE_HANDLE);
 
-        track.closeNativeHandle();
+        DomainInternals.closeTrackHandle(track);
         assertThat(fake.liveHandles).doesNotContain(trackHandle);
         assertThat(fake.liveHandles).contains(SOURCE_HANDLE);
         assertThat(countDrops(trackHandle)).isEqualTo(1);
