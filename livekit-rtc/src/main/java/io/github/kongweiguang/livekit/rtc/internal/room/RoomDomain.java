@@ -11,10 +11,13 @@ import io.github.kongweiguang.livekit.rtc.Room;
 import io.github.kongweiguang.livekit.rtc.data.DataPacket;
 import io.github.kongweiguang.livekit.rtc.data.DataPacketKind;
 import io.github.kongweiguang.livekit.rtc.data.DataPublishOptions;
+import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
+import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
 import io.github.kongweiguang.livekit.rtc.internal.ffi.NativeBuffer;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ActiveSpeakersChanged;
 import io.github.kongweiguang.livekit.rtc.internal.proto.AttributesEntry;
 import io.github.kongweiguang.livekit.rtc.internal.proto.BufferInfo;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ByteStreamOpened;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectionQualityChanged;
 import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectionStateChanged;
@@ -41,6 +44,8 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantPermissionCh
 import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantsUpdated;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.RpcMethodInvocationEvent;
+import io.github.kongweiguang.livekit.rtc.internal.proto.RpcMethodInvocationResponseRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PublishTrackCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.PublishTrackRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.SetLocalAttributesCallback;
@@ -50,6 +55,7 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.SetLocalMetadataRequest
 import io.github.kongweiguang.livekit.rtc.internal.proto.SetLocalNameCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.SetLocalNameRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.SetTrackSubscriptionPermissionsRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.TextStreamOpened;
 import io.github.kongweiguang.livekit.rtc.internal.proto.TrackMuted;
 import io.github.kongweiguang.livekit.rtc.internal.proto.TrackPublished;
 import io.github.kongweiguang.livekit.rtc.internal.proto.TrackSubscribed;
@@ -59,8 +65,12 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.TrackUnpublished;
 import io.github.kongweiguang.livekit.rtc.internal.proto.TrackUnsubscribed;
 import io.github.kongweiguang.livekit.rtc.internal.proto.UnpublishTrackCallback;
 import io.github.kongweiguang.livekit.rtc.internal.proto.UnpublishTrackRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.TranscriptionReceived;
 import io.github.kongweiguang.livekit.rtc.internal.proto.UserPacket;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import io.github.kongweiguang.livekit.rtc.rpc.RpcError;
+import io.github.kongweiguang.livekit.rtc.rpc.RpcHandler;
+import io.github.kongweiguang.livekit.rtc.rpc.RpcInvocationData;
 import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
 import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
 import io.github.kongweiguang.livekit.rtc.participant.Participant;
@@ -93,6 +103,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.time.Duration;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import org.slf4j.Logger;
@@ -123,11 +135,19 @@ public final class RoomDomain implements RoomEventSink {
     private volatile LocalParticipant localParticipant;
     private final Set<String> pendingLocalPublishedSids = new HashSet<>();
     private final Set<String> pendingLocalSubscribedSids = new HashSet<>();
+    private final RoomDataStreams dataStreams;
+    private volatile long localParticipantHandleId;
 
     public RoomDomain(Room room, RoomSessionStateMachine state, RoomEventNotifier notifier) {
         this.room = Objects.requireNonNull(room, "room");
         this.state = Objects.requireNonNull(state, "state");
         this.notifier = Objects.requireNonNull(notifier, "notifier");
+        this.dataStreams = new RoomDataStreams(room, state, () -> localParticipant);
+    }
+
+    /** Room-scoped data stream / transcription / DTMF coordinator. */
+    public RoomDataStreams dataStreams() {
+        return dataStreams;
     }
 
     // ------------------------------------------------------------------
@@ -189,6 +209,18 @@ public final class RoomDomain implements RoomEventSink {
         }
 
         this.localParticipant = newLocal;
+        this.localParticipantHandleId = localHandle;
+        if (localHandle != 0L) {
+            try {
+                AutoCloseable rpcRegistration = state.runtime().registerRpcInvocationListener(
+                        localHandle,
+                        event -> state.executeOnLane(() -> handleRpcInvocation(event)));
+                state.resources().register(rpcRegistration);
+            } catch (RuntimeException e) {
+                LOGGER.warn("Failed to register RPC invocation listener for local handle {}",
+                        localHandle, e);
+            }
+        }
         for (RemoteParticipant remote : newRemotes) {
             RemoteParticipant existing = remoteParticipants.get(remote.identity());
             if (existing != null) {
@@ -215,6 +247,7 @@ public final class RoomDomain implements RoomEventSink {
         remoteParticipants.clear();
         refreshRemoteView();
         this.localParticipant = null;
+        this.localParticipantHandleId = 0L;
         pendingLocalPublishedSids.clear();
         pendingLocalSubscribedSids.clear();
     }
@@ -676,7 +709,14 @@ public final class RoomDomain implements RoomEventSink {
     @Override
     public boolean onDataPacketReceived(RoomStateAccess roomState, DataPacketReceived event) {
         if (!event.hasUser()) {
-            // SIP DTMF packets belong to Phase 5A and carry no owned handle.
+            if (event.hasSipDtmf()) {
+                var dtmf = event.getSipDtmf();
+                String identity = event.getParticipantIdentity();
+                RemoteParticipant sender = identity == null || identity.isEmpty()
+                        ? null : remoteParticipants.get(identity);
+                notifier.sipDtmfReceived(new SipDTMF(dtmf.getCode(),
+                        dtmf.hasDigit() ? dtmf.getDigit() : "", sender));
+            }
             return true;
         }
         UserPacket user = event.getUser();
@@ -706,6 +746,173 @@ public final class RoomDomain implements RoomEventSink {
             }
         }
         return true;
+    }
+
+    @Override
+    public boolean onTranscriptionReceived(
+            RoomStateAccess roomState, TranscriptionReceived event) {
+        List<TranscriptionSegment> segments = new ArrayList<>();
+        for (io.github.kongweiguang.livekit.rtc.internal.proto.TranscriptionSegment segment
+                : event.getSegmentsList()) {
+            segments.add(new TranscriptionSegment(
+                    segment.getId(),
+                    segment.getText(),
+                    segment.getStartTime(),
+                    segment.getEndTime(),
+                    segment.getFinal(),
+                    segment.getLanguage()));
+        }
+        String identity = event.hasParticipantIdentity()
+                ? event.getParticipantIdentity() : "";
+        Participant participant = retrieveParticipant(identity);
+        TrackPublication publication = null;
+        if (participant != null && event.hasTrackSid()) {
+            publication = findPublication(participant, event.getTrackSid());
+        }
+        notifier.transcriptionReceived(List.copyOf(segments), participant, publication);
+        return true;
+    }
+
+    @Override
+    public boolean onTextStreamOpened(RoomStateAccess roomState, TextStreamOpened event) {
+        return dataStreams.onTextStreamOpened(roomState, event);
+    }
+
+    @Override
+    public boolean onByteStreamOpened(RoomStateAccess roomState, ByteStreamOpened event) {
+        return dataStreams.onByteStreamOpened(roomState, event);
+    }
+
+    // ------------------------------------------------------------------
+    // Incoming RPC invocations
+    // ------------------------------------------------------------------
+
+    private void handleRpcInvocation(FfiEvent event) {
+        if (event == null || !event.hasRpcMethodInvocation()) {
+            return;
+        }
+        RpcMethodInvocationEvent invocation = event.getRpcMethodInvocation();
+        LocalParticipant local = localParticipant;
+        if (local == null || !state.isConnected()
+                || invocation.getLocalParticipantHandle() != localParticipantHandleId) {
+            return;
+        }
+        long invocationId = invocation.getInvocationId();
+        RpcHandler handler = local.findRpcHandler(invocation.getMethod());
+        if (handler == null) {
+            sendRpcResponse(invocationId, null, RpcError.builtIn(
+                    RpcError.ErrorCode.UNSUPPORTED_METHOD));
+            return;
+        }
+        RpcInvocationData data = new RpcInvocationData(
+                invocation.getRequestId(),
+                invocation.getCallerIdentity(),
+                invocation.getPayload(),
+                Duration.ofMillis(Integer.toUnsignedLong(invocation.getResponseTimeoutMs())));
+        long generation = state.generation();
+        RpcTaskState task = new RpcTaskState();
+        AutoCloseable registration = state.resources().register(task);
+        state.runtime().runOnApplicationExecutor(() -> {
+            if (task.cancelled.get()) {
+                closeQuietly(registration);
+                return;
+            }
+            CompletableFuture<String> result;
+            try {
+                result = handler.handle(data);
+                if (result == null) {
+                    result = CompletableFuture.failedFuture(
+                            new LiveKitException("RPC handler returned null future"));
+                }
+            } catch (Throwable t) {
+                if (!task.cancelled.get() && isRpcSessionActive(generation)) {
+                    RpcError error = t instanceof RpcError rpcError
+                            ? rpcError : RpcError.builtIn(
+                                    RpcError.ErrorCode.APPLICATION_ERROR);
+                    sendRpcResponse(invocationId, null, error);
+                }
+                closeQuietly(registration);
+                return;
+            }
+            result.whenComplete((payload, error) -> {
+                try {
+                    if (task.cancelled.get() || !isRpcSessionActive(generation)) {
+                        return;
+                    }
+                    if (error != null) {
+                        Throwable cause = unwrap(error);
+                        RpcError rpcError = cause instanceof RpcError re
+                                ? re : RpcError.builtIn(
+                                        RpcError.ErrorCode.APPLICATION_ERROR);
+                        sendRpcResponse(invocationId, null, rpcError);
+                    } else {
+                        sendRpcResponse(invocationId, payload, null);
+                    }
+                } catch (Throwable t) {
+                    LOGGER.warn("Failed to complete RPC invocation response", t);
+                } finally {
+                    closeQuietly(registration);
+                }
+            });
+        });
+    }
+
+    private boolean isRpcSessionActive(long generation) {
+        return state.generation() == generation
+                && state.isConnected()
+                && localParticipant != null;
+    }
+
+    private void sendRpcResponse(long invocationId, String payload, RpcError error) {
+        LocalParticipant local = localParticipant;
+        if (local == null) {
+            return;
+        }
+        FfiRuntime runtime = state.runtime();
+        try {
+            local.withNativeHandle(localHandle -> {
+                RpcMethodInvocationResponseRequest.Builder builder =
+                        RpcMethodInvocationResponseRequest.newBuilder()
+                                .setLocalParticipantHandle(localHandle)
+                                .setInvocationId(invocationId);
+                if (payload != null) {
+                    builder.setPayload(payload);
+                }
+                if (error != null) {
+                    io.github.kongweiguang.livekit.rtc.internal.proto.RpcError.Builder protoError =
+                            io.github.kongweiguang.livekit.rtc.internal.proto.RpcError.newBuilder()
+                                    .setCode(error.code())
+                                    .setMessage(error.message());
+                    if (error.data() != null) {
+                        protoError.setData(error.data());
+                    }
+                    builder.setError(protoError.buildPartial());
+                }
+                FfiResponse response = runtime.sendRequest(FfiRequest.newBuilder()
+                        .setRpcMethodInvocationResponse(builder.buildPartial())
+                        .buildPartial());
+                if (response.hasRpcMethodInvocationResponse()
+                        && response.getRpcMethodInvocationResponse().hasError()
+                        && !response.getRpcMethodInvocationResponse().getError().isEmpty()) {
+                    LOGGER.warn("Error sending RPC invocation response: {}",
+                            response.getRpcMethodInvocationResponse().getError());
+                }
+                return null;
+            });
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to send RPC invocation response for invocation {}",
+                    invocationId, t);
+        }
+    }
+
+    private static final class RpcTaskState implements AutoCloseable {
+
+        private final AtomicBoolean cancelled = new AtomicBoolean();
+
+        @Override
+        public void close() {
+            cancelled.set(true);
+        }
     }
 
     // ------------------------------------------------------------------

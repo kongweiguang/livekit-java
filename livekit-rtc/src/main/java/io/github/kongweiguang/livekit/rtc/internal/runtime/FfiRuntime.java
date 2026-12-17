@@ -100,6 +100,10 @@ public final class FfiRuntime {
     private final CopyOnWriteArrayList<Runnable> shutdownHooks = new CopyOnWriteArrayList<>();
     private final ConcurrentHashMap<Long, RoomRegistration> roomRegistrations = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, MediaRegistration> mediaRegistrations = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Consumer<FfiEvent>> readerRegistrations =
+            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Consumer<FfiEvent>> rpcInvocationRegistrations =
+            new ConcurrentHashMap<>();
     /**
      * Serializes media-stream registration against event routing so early
      * events emitted while a stream is still being opened are either staged
@@ -424,6 +428,96 @@ public final class FfiRuntime {
                 roomRegistrations.remove(roomHandle, registration);
             }
         };
+    }
+
+    /**
+     * Registers a high-level data-stream reader event sink keyed by the reader
+     * handle. Events are delivered from the control dispatcher thread; the sink
+     * must only enqueue or signal and never run user code inline.
+     */
+    public AutoCloseable registerReaderListener(
+            long readerHandle, Consumer<FfiEvent> listener) {
+        Objects.requireNonNull(listener, "listener");
+        if (readerHandle == 0L) {
+            throw new IllegalArgumentException("readerHandle must be non-zero");
+        }
+        ensureRunningForRegistration();
+        Consumer<FfiEvent> previous = readerRegistrations.putIfAbsent(readerHandle, listener);
+        if (previous != null) {
+            throw new IllegalStateException(
+                    "Reader listener already registered for handle " + readerHandle);
+        }
+        AtomicBoolean closed = new AtomicBoolean();
+        return () -> {
+            if (closed.compareAndSet(false, true)) {
+                readerRegistrations.remove(readerHandle, listener);
+            }
+        };
+    }
+
+    /**
+     * Registers an RPC method invocation sink keyed by local participant
+     * handle. Used by the room session to enqueue invocations onto its ordered
+     * application lane without exposing internal events on public APIs.
+     */
+    public AutoCloseable registerRpcInvocationListener(
+            long localParticipantHandle, Consumer<FfiEvent> listener) {
+        Objects.requireNonNull(listener, "listener");
+        if (localParticipantHandle == 0L) {
+            throw new IllegalArgumentException("localParticipantHandle must be non-zero");
+        }
+        ensureRunningForRegistration();
+        Consumer<FfiEvent> previous =
+                rpcInvocationRegistrations.putIfAbsent(localParticipantHandle, listener);
+        if (previous != null) {
+            throw new IllegalStateException(
+                    "RPC invocation listener already registered for handle "
+                            + localParticipantHandle);
+        }
+        AtomicBoolean closed = new AtomicBoolean();
+        return () -> {
+            if (closed.compareAndSet(false, true)) {
+                rpcInvocationRegistrations.remove(localParticipantHandle, listener);
+            }
+        };
+    }
+
+    /**
+     * Runs a short internal task on the shared application executor. Used to
+     * move RPC handler execution off the room serial lane and control thread.
+     * Falls back to inline execution only if the executor has been shut down.
+     */
+    public void runOnApplicationExecutor(Runnable task) {
+        Objects.requireNonNull(task, "task");
+        pendingOperations.executeOnApplicationExecutor(task);
+    }
+
+    /** Routes a high-level data-stream reader event to its registered sink. */
+    void routeReaderEvent(FfiEvent event, long readerHandle) {
+        Consumer<FfiEvent> listener = readerRegistrations.get(readerHandle);
+        if (listener == null) {
+            return;
+        }
+        try {
+            listener.accept(event);
+        } catch (Throwable t) {
+            LOGGER.warn("Reader event listener failed for handle {}", readerHandle, t);
+        }
+    }
+
+    /** Routes an RPC method invocation event to its local participant sink. */
+    void routeRpcInvocationEvent(FfiEvent event) {
+        long localHandle = event.getRpcMethodInvocation().getLocalParticipantHandle();
+        Consumer<FfiEvent> listener = rpcInvocationRegistrations.get(localHandle);
+        if (listener == null) {
+            return;
+        }
+        try {
+            listener.accept(event);
+        } catch (Throwable t) {
+            LOGGER.warn(
+                    "RPC invocation listener failed for local handle {}", localHandle, t);
+        }
     }
 
     /** Registers an ordered media-stream event handler for a native stream handle. */

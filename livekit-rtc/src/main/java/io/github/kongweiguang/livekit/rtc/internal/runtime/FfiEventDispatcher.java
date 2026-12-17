@@ -174,6 +174,20 @@ final class FfiEventDispatcher {
                 runtime.routeRoomEvent(event);
                 return;
             }
+            case TEXT_STREAM_READER_EVENT -> {
+                runtime.routeReaderEvent(
+                        event, event.getTextStreamReaderEvent().getReaderHandle());
+                return;
+            }
+            case BYTE_STREAM_READER_EVENT -> {
+                runtime.routeReaderEvent(
+                        event, event.getByteStreamReaderEvent().getReaderHandle());
+                return;
+            }
+            case RPC_METHOD_INVOCATION -> {
+                runtime.routeRpcInvocationEvent(event);
+                return;
+            }
             case AUDIO_STREAM_EVENT -> {
                 runtime.routeMediaEvent(event, event.getAudioStreamEvent().getStreamHandle());
                 return;

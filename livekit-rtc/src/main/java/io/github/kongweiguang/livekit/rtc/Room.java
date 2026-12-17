@@ -3,7 +3,11 @@
  */
 package io.github.kongweiguang.livekit.rtc;
 
+import io.github.kongweiguang.livekit.rtc.data.ByteStreamHandler;
 import io.github.kongweiguang.livekit.rtc.data.DataPacket;
+import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
+import io.github.kongweiguang.livekit.rtc.data.TextStreamHandler;
+import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomDomain;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomEventNotifier;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomEventRouter;
@@ -15,6 +19,8 @@ import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
 import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
 import io.github.kongweiguang.livekit.rtc.participant.Participant;
 import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
+import io.github.kongweiguang.livekit.rtc.rpc.RpcHandler;
+import io.github.kongweiguang.livekit.rtc.rpc.RpcInvocationData;
 import io.github.kongweiguang.livekit.rtc.track.LocalTrack;
 import io.github.kongweiguang.livekit.rtc.track.LocalTrackPublication;
 import io.github.kongweiguang.livekit.rtc.track.RemoteTrack;
@@ -29,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -439,6 +446,65 @@ public final class Room implements AutoCloseable {
         });
     }
 
+    /** Registers a handler for incoming text streams on {@code topic}. */
+    public void registerTextStreamHandler(String topic, TextStreamHandler handler) {
+        RoomInternals.domain(this).dataStreams().registerTextStreamHandler(topic, handler);
+    }
+
+    public void unregisterTextStreamHandler(String topic) {
+        RoomInternals.domain(this).dataStreams().unregisterTextStreamHandler(topic);
+    }
+
+    /** Registers a handler for incoming byte streams on {@code topic}. */
+    public void registerByteStreamHandler(String topic, ByteStreamHandler handler) {
+        RoomInternals.domain(this).dataStreams().registerByteStreamHandler(topic, handler);
+    }
+
+    public void unregisterByteStreamHandler(String topic) {
+        RoomInternals.domain(this).dataStreams().unregisterByteStreamHandler(topic);
+    }
+
+    /** Registers a handler for an incoming RPC method on the local participant. */
+    public void registerRpcMethod(String methodName, RpcHandler handler) {
+        localParticipant().registerRpcMethod(methodName, handler);
+    }
+
+    /** Ergonomic synchronous RPC handler registration on the local participant. */
+    public void registerRpcMethodSync(
+            String methodName, Function<RpcInvocationData, String> handler) {
+        localParticipant().registerRpcMethodSync(methodName, handler);
+    }
+
+    public void unregisterRpcMethod(String methodName) {
+        localParticipant().unregisterRpcMethod(methodName);
+    }
+
+    /** Ergonomic lambda subscription for transcription events. */
+    public AutoCloseable onTranscriptionReceived(TranscriptionCallback callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onTranscriptionReceived(
+                    Room room,
+                    List<TranscriptionSegment> segments,
+                    Participant participant,
+                    TrackPublication publication) {
+                callback.onTranscriptionReceived(room, segments, participant, publication);
+            }
+        });
+    }
+
+    /** Ergonomic lambda subscription for SIP DTMF events. */
+    public AutoCloseable onSipDtmfReceived(Consumer<SipDTMF> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onSipDtmfReceived(Room room, SipDTMF dtmf) {
+                callback.accept(dtmf);
+            }
+        });
+    }
+
     // ------------------------------------------------------------------
     // Testing / internal hooks
     // ------------------------------------------------------------------
@@ -492,6 +558,16 @@ public final class Room implements AutoCloseable {
                 RemoteTrack track,
                 RemoteTrackPublication publication,
                 RemoteParticipant participant);
+    }
+
+    /** Ergonomic callback for {@link RoomListener#onTranscriptionReceived}. */
+    @FunctionalInterface
+    public interface TranscriptionCallback {
+        void onTranscriptionReceived(
+                Room room,
+                List<TranscriptionSegment> segments,
+                Participant participant,
+                TrackPublication publication);
     }
 
     private final class Notifier implements RoomEventNotifier {
@@ -670,6 +746,20 @@ public final class Room implements AutoCloseable {
         @Override
         public void dataReceived(DataPacket packet) {
             dispatch(listener -> listener.onDataReceived(Room.this, packet));
+        }
+
+        @Override
+        public void transcriptionReceived(
+                List<TranscriptionSegment> segments,
+                Participant participant,
+                TrackPublication publication) {
+            dispatch(listener -> listener.onTranscriptionReceived(
+                    Room.this, segments, participant, publication));
+        }
+
+        @Override
+        public void sipDtmfReceived(SipDTMF dtmf) {
+            dispatch(listener -> listener.onSipDtmfReceived(Room.this, dtmf));
         }
     }
 

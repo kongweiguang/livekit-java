@@ -445,6 +445,39 @@ class OwnedHandleCoverageTest {
     }
 
     @Test
+    void phase5DataStreamOwnedHandlesAreRegisteredAndExtracted() {
+        assertThat(OwnedHandleExtractor.ownershipPolicies())
+                .containsEntry("room_event.byte_stream_opened.reader.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.ROOM_OWNED)
+                .containsEntry("room_event.text_stream_opened.reader.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.ROOM_OWNED)
+                .containsEntry("byte_stream_open.writer.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.CALLER_OWNED)
+                .containsEntry("text_stream_open.writer.handle",
+                        OwnedHandleExtractor.OwnershipPolicy.CALLER_OWNED);
+
+        FfiEvent byteOpened = roomEvent(RoomEvent.newBuilder()
+                .setByteStreamOpened(ByteStreamOpened.newBuilder()
+                        .setParticipantIdentity("p")
+                        .setReader(OwnedByteStreamReader.newBuilder()
+                                .setHandle(handle(701L))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        assertThat(OwnedHandleExtractor.extractEventHandles(byteOpened)).containsExactly(701L);
+
+        FfiEvent textOpen = FfiEvent.newBuilder()
+                .setTextStreamOpen(TextStreamOpenCallback.newBuilder()
+                        .setAsyncId(1L)
+                        .setWriter(OwnedTextStreamWriter.newBuilder()
+                                .setHandle(handle(702L))
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial();
+        assertThat(OwnedHandleExtractor.extractEventHandles(textOpen)).containsExactly(702L);
+    }
+
+    @Test
     void errorVariantsAndZeroHandleIdsAreIgnored() {
         assertThat(OwnedHandleExtractor.extractResponseHandles(FfiResponse.newBuilder()
                 .setNewSoxResampler(NewSoxResamplerResponse.newBuilder()

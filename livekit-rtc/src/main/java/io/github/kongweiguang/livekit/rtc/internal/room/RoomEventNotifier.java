@@ -6,6 +6,8 @@ package io.github.kongweiguang.livekit.rtc.internal.room;
 import io.github.kongweiguang.livekit.rtc.ConnectionState;
 import io.github.kongweiguang.livekit.rtc.DisconnectReason;
 import io.github.kongweiguang.livekit.rtc.data.DataPacket;
+import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
+import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
 import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
 import io.github.kongweiguang.livekit.rtc.participant.Participant;
 import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
@@ -118,5 +120,14 @@ public interface RoomEventNotifier {
     }
 
     default void dataReceived(DataPacket packet) {
+    }
+
+    default void transcriptionReceived(
+            List<TranscriptionSegment> segments,
+            Participant participant,
+            TrackPublication publication) {
+    }
+
+    default void sipDtmfReceived(SipDTMF dtmf) {
     }
 }

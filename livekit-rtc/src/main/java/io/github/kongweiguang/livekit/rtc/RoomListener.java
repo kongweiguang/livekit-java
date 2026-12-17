@@ -4,6 +4,8 @@
 package io.github.kongweiguang.livekit.rtc;
 
 import io.github.kongweiguang.livekit.rtc.data.DataPacket;
+import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
+import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
 import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
 import io.github.kongweiguang.livekit.rtc.participant.Participant;
 import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
@@ -161,5 +163,17 @@ public interface RoomListener {
 
     /** Called when a user data packet is received from the room. */
     default void onDataReceived(Room room, DataPacket packet) {
+    }
+
+    /** Called when a transcription payload is received from the room. */
+    default void onTranscriptionReceived(
+            Room room,
+            List<TranscriptionSegment> segments,
+            Participant participant,
+            TrackPublication publication) {
+    }
+
+    /** Called when a SIP DTMF signal is received from the room. */
+    default void onSipDtmfReceived(Room room, SipDTMF dtmf) {
     }
 }

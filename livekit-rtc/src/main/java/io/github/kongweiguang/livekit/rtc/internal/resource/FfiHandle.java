@@ -127,11 +127,17 @@ public final class FfiHandle implements AutoCloseable {
     /**
      * Transitions {@code OWNED -> CONSUMED} for Rust {@code take_handle()}
      * requests. Suppresses the individual drop and cleaner fallback.
+     *
+     * @return {@code true} if this call performed the transition; {@code false}
+     *     when another terminal transition already won (for example a
+     *     concurrent {@link #close()} or runtime invalidation)
      */
-    public void markConsumed() {
+    public boolean markConsumed() {
         if (state.compareAndSet(HandleState.OWNED, HandleState.CONSUMED)) {
             cleanable.clean();
+            return true;
         }
+        return false;
     }
 
     /**

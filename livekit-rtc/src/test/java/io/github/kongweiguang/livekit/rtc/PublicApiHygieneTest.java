@@ -13,9 +13,30 @@ import io.github.kongweiguang.livekit.rtc.audio.AudioResamplerQuality;
 import io.github.kongweiguang.livekit.rtc.audio.AudioSource;
 import io.github.kongweiguang.livekit.rtc.audio.AudioStream;
 import io.github.kongweiguang.livekit.rtc.audio.NoiseCancellationOptions;
+import io.github.kongweiguang.livekit.rtc.data.ByteStreamHandler;
+import io.github.kongweiguang.livekit.rtc.data.ByteStreamInfo;
+import io.github.kongweiguang.livekit.rtc.data.ByteStreamReader;
+import io.github.kongweiguang.livekit.rtc.data.ByteStreamWriter;
 import io.github.kongweiguang.livekit.rtc.data.DataPacket;
 import io.github.kongweiguang.livekit.rtc.data.DataPacketKind;
 import io.github.kongweiguang.livekit.rtc.data.DataPublishOptions;
+import io.github.kongweiguang.livekit.rtc.data.SendFileOptions;
+import io.github.kongweiguang.livekit.rtc.data.SendTextOptions;
+import io.github.kongweiguang.livekit.rtc.data.SipDTMF;
+import io.github.kongweiguang.livekit.rtc.data.StreamBytesOptions;
+import io.github.kongweiguang.livekit.rtc.data.StreamException;
+import io.github.kongweiguang.livekit.rtc.data.StreamTextOptions;
+import io.github.kongweiguang.livekit.rtc.data.TextStreamHandler;
+import io.github.kongweiguang.livekit.rtc.data.TextStreamInfo;
+import io.github.kongweiguang.livekit.rtc.data.TextStreamReader;
+import io.github.kongweiguang.livekit.rtc.data.TextStreamWriter;
+import io.github.kongweiguang.livekit.rtc.data.Transcription;
+import io.github.kongweiguang.livekit.rtc.data.TranscriptionSegment;
+import io.github.kongweiguang.livekit.rtc.rpc.RpcCallInfo;
+import io.github.kongweiguang.livekit.rtc.rpc.RpcError;
+import io.github.kongweiguang.livekit.rtc.rpc.RpcHandler;
+import io.github.kongweiguang.livekit.rtc.rpc.RpcInterceptor;
+import io.github.kongweiguang.livekit.rtc.rpc.RpcInvocationData;
 import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
 import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
 import io.github.kongweiguang.livekit.rtc.participant.Participant;
@@ -151,7 +172,34 @@ class PublicApiHygieneTest {
             EncodedRateControl.class,
             EncodedVideoSourceFeedback.class,
             EncodedVideoSource.class,
-            AVSynchronizer.class);
+            AVSynchronizer.class,
+            StreamException.class,
+            TextStreamInfo.class,
+            ByteStreamInfo.class,
+            TextStreamHandler.class,
+            ByteStreamHandler.class,
+            TextStreamReader.class,
+            ByteStreamReader.class,
+            TextStreamWriter.class,
+            ByteStreamWriter.class,
+            SendTextOptions.class,
+            SendTextOptions.Builder.class,
+            StreamTextOptions.class,
+            StreamTextOptions.Builder.class,
+            SendFileOptions.class,
+            SendFileOptions.Builder.class,
+            StreamBytesOptions.class,
+            StreamBytesOptions.Builder.class,
+            TranscriptionSegment.class,
+            Transcription.class,
+            SipDTMF.class,
+            RpcError.class,
+            RpcError.ErrorCode.class,
+            RpcInvocationData.class,
+            RpcCallInfo.class,
+            RpcHandler.class,
+            RpcInterceptor.class,
+            Room.TranscriptionCallback.class);
 
     @Test
     void publicSignaturesNeverExposeInternalProtobufOrJnaTypes() {
