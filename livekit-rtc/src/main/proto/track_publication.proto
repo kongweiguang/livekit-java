@@ -17,7 +17,7 @@ syntax = "proto2";
 package livekit.proto;
 
 // livekit-java localization: keep generated Java classes inside the SDK; the protobuf wire format is unchanged.
-option java_package = "io.livekit.rtc.internal.proto";
+option java_package = "io.github.kongweiguang.livekit.rtc.internal.proto";
 option java_multiple_files = true;
 option java_outer_classname = "TrackPublicationProto";
 option csharp_namespace = "LiveKit.Proto";

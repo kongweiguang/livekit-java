@@ -175,7 +175,7 @@
           <doclint>none</doclint>
           <quiet>true</quiet>
           <!-- Generated protobuf sources are internal implementation details and carry no public Javadoc contract. -->
-          <excludePackageNames>io.livekit.rtc.internal.proto</excludePackageNames>
+          <excludePackageNames>io.github.kongweiguang.livekit.rtc.internal.proto</excludePackageNames>
         </configuration>
         <executions>
           <execution>
