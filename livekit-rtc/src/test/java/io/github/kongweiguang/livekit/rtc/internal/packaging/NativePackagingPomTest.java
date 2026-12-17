@@ -118,28 +118,60 @@ class NativePackagingPomTest {
     }
 
     @Test
-    void rootPomReleaseProfileConfiguresGpgSigningOnlyWhenActivated() throws Exception {
+    void rootPomOssrhProfileConfiguresCentralPublishingAndGpgSigningOnlyWhenActivated()
+            throws Exception {
         Path rootPom = reactorRoot().resolve("pom.xml");
         Document document = parse(rootPom);
         Element project = document.getDocumentElement();
         Element profiles = directChild(project, "profiles");
         assertThat(profiles).isNotNull();
-        Element releaseProfile = null;
+        Element ossrhProfile = null;
         for (Element profile : directChildren(profiles, "profile")) {
-            if ("release".equals(text(directChild(profile, "id")))) {
-                releaseProfile = profile;
+            if ("ossrh".equals(text(directChild(profile, "id")))) {
+                ossrhProfile = profile;
             }
         }
-        assertThat(releaseProfile).as("release profile").isNotNull();
-        Element plugins = directChild(directChild(releaseProfile, "build"), "plugins");
+        assertThat(ossrhProfile).as("ossrh profile").isNotNull();
+        Element plugins = directChild(directChild(ossrhProfile, "build"), "plugins");
+
+        Element central = pluginByArtifact(plugins, "central-publishing-maven-plugin");
+        assertThat(central).as("central-publishing-maven-plugin in ossrh profile").isNotNull();
+        assertThat(text(directChild(central, "groupId"))).isEqualTo("org.sonatype.central");
+        assertThat(text(directChild(central, "extensions"))).isEqualTo("true");
+        Element centralConfiguration = directChild(central, "configuration");
+        assertThat(text(directChild(centralConfiguration, "publishingServerId"))).isEqualTo("ossrh");
+        assertThat(text(directChild(centralConfiguration, "autoPublish"))).isEqualTo("true");
+        assertThat(text(directChild(centralConfiguration, "waitUntil"))).isEqualTo("published");
+
         Element gpg = pluginByArtifact(plugins, "maven-gpg-plugin");
-        assertThat(gpg).as("maven-gpg-plugin in release profile").isNotNull();
+        assertThat(gpg).as("maven-gpg-plugin in ossrh profile").isNotNull();
         assertThat(allText(gpg, "goal")).contains("sign");
+        assertThat(allText(gpg, "phase")).contains("verify");
+        assertThat(allText(gpg, "arg")).contains("--pinentry-mode", "loopback");
 
         Element defaultPlugins = directChild(directChild(project, "build"), "plugins");
         assertThat(pluginByArtifact(defaultPlugins, "maven-gpg-plugin"))
                 .as("default builds must stay unsigned")
                 .isNull();
+        assertThat(pluginByArtifact(defaultPlugins, "central-publishing-maven-plugin"))
+                .as("default builds must not publish to Maven Central")
+                .isNull();
+    }
+
+    @Test
+    void examplesPomSkipsDeployAndCentralPublishing() throws Exception {
+        Path examplesPom = reactorRoot().resolve("livekit-rtc-examples/pom.xml");
+        Document document = parse(examplesPom);
+        Element plugins = directChild(directChild(document.getDocumentElement(), "build"), "plugins");
+
+        Element deploy = pluginByArtifact(plugins, "maven-deploy-plugin");
+        assertThat(deploy).as("maven-deploy-plugin in examples pom").isNotNull();
+        assertThat(text(directChild(directChild(deploy, "configuration"), "skip"))).isEqualTo("true");
+
+        Element central = pluginByArtifact(plugins, "central-publishing-maven-plugin");
+        assertThat(central).as("central-publishing-maven-plugin in examples pom").isNotNull();
+        assertThat(text(directChild(directChild(central, "configuration"), "skipPublishing")))
+                .isEqualTo("true");
     }
 
     private static Document parse(Path pom) throws Exception {

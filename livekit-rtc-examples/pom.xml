@@ -8,13 +8,35 @@
   <parent>
     <groupId>io.github.kongweiguang</groupId>
     <artifactId>livekit-java-parent</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.1.0</version>
     <relativePath>../pom.xml</relativePath>
   </parent>
 
   <artifactId>livekit-rtc-examples</artifactId>
   <name>livekit-rtc-examples</name>
   <description>Runnable examples for the livekit-rtc Java SDK.</description>
+
+  <build>
+    <plugins>
+      <!-- Examples are local samples only and must never be published to Maven Central. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-deploy-plugin</artifactId>
+        <version>3.1.4</version>
+        <configuration>
+          <skip>true</skip>
+        </configuration>
+      </plugin>
+      <plugin>
+        <groupId>org.sonatype.central</groupId>
+        <artifactId>central-publishing-maven-plugin</artifactId>
+        <version>0.8.0</version>
+        <configuration>
+          <skipPublishing>true</skipPublishing>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
 
   <dependencies>
     <dependency>

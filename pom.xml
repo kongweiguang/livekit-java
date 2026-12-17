@@ -7,7 +7,7 @@
 
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>livekit-java-parent</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>0.1.0</version>
   <packaging>pom</packaging>
 
   <name>livekit-java</name>
@@ -26,15 +26,18 @@
     <developer>
       <id>kongweiguang</id>
       <name>kongweiguang</name>
+      <email>240524885@qq.com</email>
       <url>https://github.com/kongweiguang</url>
+      <organization>https://github.com/kongweiguang</organization>
+      <organizationUrl>https://github.com/kongweiguang</organizationUrl>
     </developer>
   </developers>
 
   <scm>
-    <connection>scm:git:git://github.com/kongweiguang/livekit-java.git</connection>
+    <connection>scm:git:https://github.com/kongweiguang/livekit-java.git</connection>
     <developerConnection>scm:git:ssh://git@github.com/kongweiguang/livekit-java.git</developerConnection>
     <url>https://github.com/kongweiguang/livekit-java</url>
-    <tag>HEAD</tag>
+    <tag>v0.1.0</tag>
   </scm>
 
   <modules>
@@ -191,13 +194,26 @@
 
   <profiles>
     <profile>
-      <id>release</id>
+      <id>ossrh</id>
       <build>
         <plugins>
+          <!-- Stages the full reactor bundle and publishes to Maven Central via the ossrh server. -->
+          <plugin>
+            <groupId>org.sonatype.central</groupId>
+            <artifactId>central-publishing-maven-plugin</artifactId>
+            <version>0.8.0</version>
+            <extensions>true</extensions>
+            <configuration>
+              <publishingServerId>ossrh</publishingServerId>
+              <autoPublish>true</autoPublish>
+              <waitUntil>published</waitUntil>
+            </configuration>
+          </plugin>
+          <!-- Signs every attached artifact (main, sources, javadoc, classifiers) during verify. -->
           <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-gpg-plugin</artifactId>
-            <version>3.2.8</version>
+            <version>3.2.7</version>
             <executions>
               <execution>
                 <id>sign-artifacts</id>

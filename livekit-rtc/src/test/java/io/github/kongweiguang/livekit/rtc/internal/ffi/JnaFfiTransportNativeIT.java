@@ -32,7 +32,7 @@ class JnaFfiTransportNativeIT {
         JnaFfiTransport transport = new JnaFfiTransport();
         try {
             BlockingQueue<byte[]> events = new LinkedBlockingQueue<>();
-            transport.initialize(events::offer, true, "java", "0.1.0-SNAPSHOT");
+            transport.initialize(events::offer, true, "java", "0.1.0");
 
             // (a) captureLogs=true must deliver real LogBatch FfiEvent bytes asynchronously.
             FfiEvent logEvent = awaitLogEvent(events, 10, TimeUnit.SECONDS);

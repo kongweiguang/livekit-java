@@ -48,15 +48,15 @@ class JnaFfiTransportUnitTest {
     void initializeEncodesRustBoolAsOneByte() {
         FakeLiveKitFfi trueFake = new FakeLiveKitFfi();
         JnaFfiTransport trueTransport = new JnaFfiTransport(trueFake);
-        trueTransport.initialize(raw -> { }, true, "java", "0.1.0-SNAPSHOT");
+        trueTransport.initialize(raw -> { }, true, "java", "0.1.0");
         assertThat(trueFake.initializeCalls).isEqualTo(1);
         assertThat(trueFake.captureLogs).isEqualTo((byte) 1);
         assertThat(trueFake.sdk).isEqualTo("java");
-        assertThat(trueFake.sdkVersion).isEqualTo("0.1.0-SNAPSHOT");
+        assertThat(trueFake.sdkVersion).isEqualTo("0.1.0");
 
         FakeLiveKitFfi falseFake = new FakeLiveKitFfi();
         JnaFfiTransport falseTransport = new JnaFfiTransport(falseFake);
-        falseTransport.initialize(raw -> { }, false, "java", "0.1.0-SNAPSHOT");
+        falseTransport.initialize(raw -> { }, false, "java", "0.1.0");
         assertThat(falseFake.captureLogs).isEqualTo((byte) 0);
     }
 
@@ -66,7 +66,7 @@ class JnaFfiTransportUnitTest {
         fake.responseBytes = new byte[] {10, 20, 30};
         fake.requestHandleId = 77L;
         JnaFfiTransport transport = new JnaFfiTransport(fake);
-        transport.initialize(raw -> { }, false, "java", "0.1.0-SNAPSHOT");
+        transport.initialize(raw -> { }, false, "java", "0.1.0");
 
         byte[] request = new byte[] {1, 2, 3};
         byte[] response = transport.request(request);
@@ -84,7 +84,7 @@ class JnaFfiTransportUnitTest {
         fake.responseBytes = new byte[] {9};
         fake.requestHandleId = 11L;
         JnaFfiTransport transport = new JnaFfiTransport(fake);
-        transport.initialize(raw -> { }, false, "java", "0.1.0-SNAPSHOT");
+        transport.initialize(raw -> { }, false, "java", "0.1.0");
 
         byte[] response = transport.request(new byte[0]);
 
@@ -102,7 +102,7 @@ class JnaFfiTransportUnitTest {
         fake.requestHandleId = 0L;
         fake.responseBytes = new byte[] {1};
         JnaFfiTransport transport = new JnaFfiTransport(fake);
-        transport.initialize(raw -> { }, false, "java", "0.1.0-SNAPSHOT");
+        transport.initialize(raw -> { }, false, "java", "0.1.0");
 
         assertThatThrownBy(() -> transport.request(new byte[] {1}))
                 .isInstanceOf(FfiException.class)
@@ -117,7 +117,7 @@ class JnaFfiTransportUnitTest {
         fake.responseLengthOverride = (long) Integer.MAX_VALUE + 1L;
         fake.responsePointerNull = true;
         JnaFfiTransport transport = new JnaFfiTransport(fake);
-        transport.initialize(raw -> { }, false, "java", "0.1.0-SNAPSHOT");
+        transport.initialize(raw -> { }, false, "java", "0.1.0");
 
         assertThatThrownBy(() -> transport.request(new byte[] {1}))
                 .isInstanceOf(FfiException.class)
@@ -132,7 +132,7 @@ class JnaFfiTransportUnitTest {
         fake.responseLengthOverride = 4L;
         fake.responsePointerNull = true;
         JnaFfiTransport transport = new JnaFfiTransport(fake);
-        transport.initialize(raw -> { }, false, "java", "0.1.0-SNAPSHOT");
+        transport.initialize(raw -> { }, false, "java", "0.1.0");
 
         assertThatThrownBy(() -> transport.request(new byte[] {1}))
                 .isInstanceOf(FfiException.class)
@@ -172,7 +172,7 @@ class JnaFfiTransportUnitTest {
             received.add(payload);
             throw new IllegalStateException("consumer failure must not escape callback");
         };
-        transport.initialize(throwingConsumer, true, "java", "0.1.0-SNAPSHOT");
+        transport.initialize(throwingConsumer, true, "java", "0.1.0");
         assertThat(fake.callback).isNotNull();
 
         Memory nativeEvent = new Memory(4);
@@ -206,15 +206,15 @@ class JnaFfiTransportUnitTest {
 
         FakeLiveKitFfi initializedFake = new FakeLiveKitFfi();
         JnaFfiTransport initializedTransport = new JnaFfiTransport(initializedFake);
-        initializedTransport.initialize(raw -> { }, false, "java", "0.1.0-SNAPSHOT");
-        assertThatThrownBy(() -> initializedTransport.initialize(raw -> { }, false, "java", "0.1.0-SNAPSHOT"))
+        initializedTransport.initialize(raw -> { }, false, "java", "0.1.0");
+        assertThatThrownBy(() -> initializedTransport.initialize(raw -> { }, false, "java", "0.1.0"))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("already initialized");
 
         initializedTransport.dispose();
         initializedTransport.dispose();
         assertThat(initializedFake.disposeCalls).isEqualTo(1);
-        assertThatThrownBy(() -> initializedTransport.initialize(raw -> { }, false, "java", "0.1.0-SNAPSHOT"))
+        assertThatThrownBy(() -> initializedTransport.initialize(raw -> { }, false, "java", "0.1.0"))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("disposed");
         assertThatThrownBy(() -> initializedTransport.request(new byte[] {1}))
@@ -227,12 +227,12 @@ class JnaFfiTransportUnitTest {
         fake.initializeFailure = new IllegalStateException("native init failed");
         JnaFfiTransport transport = new JnaFfiTransport(fake);
 
-        assertThatThrownBy(() -> transport.initialize(raw -> { }, true, "java", "0.1.0-SNAPSHOT"))
+        assertThatThrownBy(() -> transport.initialize(raw -> { }, true, "java", "0.1.0"))
                 .isSameAs(fake.initializeFailure);
         assertThat(fake.initializeCalls).isEqualTo(1);
 
         fake.initializeFailure = null;
-        transport.initialize(raw -> { }, false, "java", "0.1.0-SNAPSHOT");
+        transport.initialize(raw -> { }, false, "java", "0.1.0");
         assertThat(fake.initializeCalls).isEqualTo(2);
         assertThat(fake.captureLogs).isEqualTo((byte) 0);
     }

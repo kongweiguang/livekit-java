@@ -2,9 +2,35 @@
 
 # livekit-java
 
-Minimal, production-ready Java realtime SDK for LiveKit.
+[![CI](https://github.com/kongweiguang/livekit-java/actions/workflows/ci.yml/badge.svg)](https://github.com/kongweiguang/livekit-java/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/io.github.kongweiguang/livekit-rtc.svg?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.kongweiguang/livekit-rtc)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![JDK](https://img.shields.io/badge/JDK-21%2B-blue.svg)](#requirements)
+[![livekit-ffi](https://img.shields.io/badge/livekit--ffi-v0.18.0-blue.svg)](https://github.com/livekit/rust-sdks/releases/tag/livekit-ffi%2Fv0.18.0)
 
-`livekit-java` talks directly to the official Rust `livekit-ffi` v0.18.0 library (`livekit/rust-sdks` @ `505e01af`) through a small isolated JNA bridge. It requires **JDK 21** with **no `--enable-preview`** flags, has **zero Python sidecar**, and keeps its core dependency tree to `jna`, `protobuf-java` and `slf4j-api`.
+Minimal, production-ready Java realtime SDK for LiveKit, built directly on the official Rust `livekit-ffi` v0.18.0 library.
+
+`livekit-java` talks directly to the Rust `livekit-ffi` library (`livekit/rust-sdks` @ `505e01af`) through a small isolated JNA bridge. It requires **JDK 21** with **no `--enable-preview`** flags, has **zero Python sidecar**, and keeps its core dependency tree to `jna`, `protobuf-java` and `slf4j-api`. The public API lives under `io.github.kongweiguang.livekit.rtc`; generated protobuf types and runtime internals stay hidden under `internal.*`.
+
+## Feature Matrix
+
+| Capability | Highlights |
+| --- | --- |
+| **Room, Participants & Tracks** | `Room` lifecycle (`NEW → RUNNING → CLOSING → CLOSED`), `LocalParticipant` / `RemoteParticipant`, track publications and subscriptions, metadata/name updates and lifecycle listeners. |
+| **Realtime Audio** | 48 kHz PCM capture/playout with `AudioSource` and `AudioStream`, `LocalAudioTrack` / `RemoteAudioTrack`, `AudioFrame` WAV export, `AudioResampler`, `AudioMixer`, `AudioFilter`, `FrameProcessor` and native APM. |
+| **Realtime Video** | RGBA/BGRA/I420 `VideoFrame` capture with `VideoSource`, `LocalVideoTrack` / `RemoteVideoTrack`, `VideoStream`, `EncodedVideoSource`, pixel-layout conversion and `AVSynchronizer`. |
+| **Data Packets & Data Streams** | Reliable/lossy `DataPacket` messaging, one-shot and incremental `TextStreamWriter` / `ByteStreamWriter`, topic handlers and file streaming. |
+| **Bidirectional RPC** | Sync and async RPC method handlers, outgoing interceptors, `RpcError` propagation and per-call timeouts. |
+| **E2EE** | `E2EEOptions`, `KeyProvider` shared-key management, ratcheting and key export/import. |
+| **DataTrack** | `LocalDataTrack` / `RemoteDataTrack` publishing, subscriptions and `DataTrackStream` frame consumption. |
+| **APM & RTC Stats** | Native echo cancellation, noise suppression and gain control; session-wide and per-track `RtcStats` reports. |
+| **Native Packaging** | Five independently classified `livekit-rtc-natives` JARs (Windows, Linux x64/arm64, macOS x64/arm64) with atomic classpath extraction. |
+
+## Requirements
+
+- **JDK 21+** — compiled with `--release 21`; no `--enable-preview` flags are required.
+- **No Python sidecar** — the SDK talks to `livekit-ffi` directly through a small JNA bridge.
+- **Runtime dependencies** — `net.java.dev.jna:jna`, `com.google.protobuf:protobuf-java` and `org.slf4j:slf4j-api`. Add your own SLF4J binding (for example `logback-classic`).
 
 ## Architecture
 
@@ -21,14 +47,14 @@ Public API lives under `io.github.kongweiguang.livekit.rtc` (`participant`, `tra
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>livekit-rtc</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>0.1.0</version>
 </dependency>
 
 <!-- Add exactly one platform classifier for your target OS/architecture. -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>livekit-rtc-natives</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>0.1.0</version>
   <classifier>windows-x86_64</classifier>
 </dependency>
 ```
@@ -506,3 +532,24 @@ Verify the packaged JARs in a fresh stock JDK 21 JVM with no `--enable-preview`,
 ```
 
 The script stages the verified cached DLL into `livekit-rtc-natives/staging/windows-x86_64/`, packages the full reactor with `-Pnatives-windows-x86_64`, compiles the smoke consumer against the packaged JARs, launches a child JVM whose classpath contains only `livekit-rtc`, `livekit-rtc-natives-...-windows-x86_64.jar` and the runtime dependencies, and asserts that the native library was extracted from the classified JAR. It also verifies that the unclassified/sources/javadoc natives JARs contain zero native binaries and runs a multi-profile native packaging check covering all five classifiers. It always removes the staged `livekit-rtc-natives/staging` directory afterwards.
+
+### Download All Targets
+
+```bash
+# Linux/macOS: download, SHA-256 verify and stage all five official targets in one command
+./scripts/download-ffi.sh --all --stage
+```
+
+```powershell
+# Windows PowerShell: download, SHA-256 verify and stage all five official targets
+.\scripts\download-ffi.ps1 -All -Stage
+```
+
+## Continuous Integration & Release
+
+- **CI** (`.github/workflows/ci.yml`) runs `mvn verify` with the pinned native `livekit-ffi` v0.18.0 library on Linux, Windows and macOS, including the native integration tests, plus the packaged-consumer smoke check on Linux and Windows.
+- **Release** (`v*` tag push or manual `workflow_dispatch` dry-run) verifies that the tag matches the POM version, downloads and SHA-256-verifies all five native binaries, runs the Linux native tests, deploys signed artifacts to Maven Central with `-Possrh` and creates a GitHub Release after publishing succeeds.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution of the vendored LiveKit FFI protocol schemas and prebuilt `livekit-ffi` v0.18.0 native libraries from `livekit/rust-sdks` (Copyright LiveKit, Inc., Apache License 2.0).

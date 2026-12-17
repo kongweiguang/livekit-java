@@ -14,7 +14,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Platform = 'windows-x86_64'
+    [string]$Platform = ''
 )
 
 Set-StrictMode -Version Latest
@@ -34,6 +34,30 @@ function Get-PomProperty {
         return $Matches[1].Trim()
     }
     throw "Property '$Name' not found in root pom.xml"
+}
+
+function Get-RootProjectVersion {
+    param([string]$PomText)
+    # Anchor on the reactor root artifactId so future parent/plugin metadata cannot shadow it.
+    if ($PomText -match '<artifactId>\s*livekit-java-parent\s*</artifactId>\s*<version>\s*([^<\s]+)\s*</version>') {
+        return $Matches[1]
+    }
+    return Get-PomProperty -PomText $PomText -Name 'version'
+}
+
+function Get-DefaultPlatform {
+    if ($env:OS -eq 'Windows_NT') {
+        return 'windows-x86_64'
+    }
+    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    $isMac = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+        [System.Runtime.InteropServices.OSPlatform]::OSX)
+    if ($isMac) {
+        if ($arch -eq 'arm64') { return 'macos-arm64' }
+        return 'macos-x86_64'
+    }
+    if ($arch -eq 'arm64') { return 'linux-aarch64' }
+    return 'linux-x86_64'
 }
 
 function Get-Sha256Lower {
@@ -122,8 +146,9 @@ function Resolve-Tool {
         [string]$Name,
         [string]$JavaHome
     )
+    $fileName = if ($env:OS -eq 'Windows_NT') { $Name + '.exe' } else { $Name }
     if (-not [string]::IsNullOrWhiteSpace($JavaHome)) {
-        $candidate = Join-Path (Join-Path $JavaHome 'bin') ($Name + '.exe')
+        $candidate = Join-Path (Join-Path $JavaHome 'bin') $fileName
         if (Test-Path -LiteralPath $candidate -PathType Leaf) {
             return $candidate
         }
@@ -204,8 +229,12 @@ function Invoke-CapturedProcess {
 
 $success = $false
 try {
-    $mvnVersion = Get-PomProperty -PomText (Get-Content -Raw -LiteralPath (Join-Path $root 'pom.xml')) -Name 'version'
+    if ([string]::IsNullOrWhiteSpace($Platform)) {
+        $Platform = Get-DefaultPlatform
+    }
     $pomText = Get-Content -Raw -LiteralPath (Join-Path $root 'pom.xml')
+    $mvnVersion = Get-RootProjectVersion -PomText $pomText
+    $pathSeparator = [System.IO.Path]::PathSeparator.ToString()
     $jnaVersion = Get-PomProperty -PomText $pomText -Name 'jna.version'
     $protobufVersion = Get-PomProperty -PomText $pomText -Name 'protobuf.version'
     $slf4jVersion = Get-PomProperty -PomText $pomText -Name 'slf4j.version'
@@ -221,7 +250,7 @@ try {
     Remove-ForeignClassifierJars -NativesTarget $realNativesTarget
 
     Write-Host '=== 1. Stage verified native library ==='
-    $downloadScript = Join-Path $root 'scripts\download-ffi.ps1'
+    $downloadScript = Join-Path (Join-Path $root 'scripts') 'download-ffi.ps1'
     if (-not (Test-Path -LiteralPath $downloadScript -PathType Leaf)) {
         throw "Missing native download script: $downloadScript"
     }
@@ -233,7 +262,8 @@ try {
     $stagedLibrarySha256 = Get-Sha256Lower -Path $stagedLibrary
 
     Write-Host '=== 2. Package full reactor with natives profile ==='
-    $mvnw = Join-Path $root 'mvnw.cmd'
+    $mvnwName = if ($env:OS -eq 'Windows_NT') { 'mvnw.cmd' } else { 'mvnw' }
+    $mvnw = Join-Path $root $mvnwName
     if (-not (Test-Path -LiteralPath $mvnw -PathType Leaf)) {
         throw "Missing Maven wrapper: $mvnw"
     }
@@ -307,7 +337,7 @@ try {
         throw "Missing packaged consumer smoke source: $smokeSource"
     }
     $dependencyJars = @($jnaJar, $protobufJar, $slf4jJar)
-    $compileClasspath = (@($coreJar, $nativesJar) + $dependencyJars) -join ';'
+    $compileClasspath = (@($coreJar, $nativesJar) + $dependencyJars) -join $pathSeparator
     Invoke-Checked -FilePath $javac -Arguments @(
         '-encoding', 'UTF-8',
         '-d', $smokeClasses,
@@ -316,7 +346,7 @@ try {
     ) -WorkingDirectory $root
 
     Write-Host '=== 5. Launch fresh stock JDK 21 consumer ==='
-    $runtimeClasspath = (@($coreJar, $nativesJar) + $dependencyJars + @($smokeClasses)) -join ';'
+    $runtimeClasspath = (@($coreJar, $nativesJar) + $dependencyJars + @($smokeClasses)) -join $pathSeparator
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $java
     $psi.Arguments = "-Djava.io.tmpdir=`"$consumerTmp`" -cp `"$runtimeClasspath`" io.github.kongweiguang.livekit.rtc.examples.PackagedConsumerSmoke"
