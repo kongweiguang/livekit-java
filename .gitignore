@@ -1,0 +1,33 @@
+# @author kongweiguang
+# Build output
+target/
+out/
+*.class
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.settings/
+.project
+.classpath
+
+# Native binaries and FFI download cache
+*.dll
+*.so
+*.dylib
+*.zip
+.ffi-cache/
+livekit-rtc-natives/src/main/resources/
+
+# Logs, temporary files and local secrets
+*.log
+logs/
+*.tmp
+*.temp
+*.swp
+*~
+.env
+.env.*
+.DS_Store
+Thumbs.db
