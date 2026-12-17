@@ -5,6 +5,17 @@ package io.github.kongweiguang.livekit.rtc.internal.room;
 
 import io.github.kongweiguang.livekit.rtc.ConnectionState;
 import io.github.kongweiguang.livekit.rtc.DisconnectReason;
+import io.github.kongweiguang.livekit.rtc.data.DataPacket;
+import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
+import io.github.kongweiguang.livekit.rtc.participant.Participant;
+import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
+import io.github.kongweiguang.livekit.rtc.track.LocalTrack;
+import io.github.kongweiguang.livekit.rtc.track.LocalTrackPublication;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrack;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
+import io.github.kongweiguang.livekit.rtc.track.TrackPublication;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Internal sink receiving lifecycle notifications from
@@ -33,4 +44,79 @@ public interface RoomEventNotifier {
     void moved();
 
     void tokenRefreshed();
+
+    default void participantConnected(RemoteParticipant participant) {
+    }
+
+    default void participantDisconnected(RemoteParticipant participant) {
+    }
+
+    default void participantActive(RemoteParticipant participant) {
+    }
+
+    default void localTrackPublished(LocalTrackPublication publication, LocalTrack track) {
+    }
+
+    default void localTrackUnpublished(LocalTrackPublication publication) {
+    }
+
+    default void localTrackRepublished(LocalTrackPublication publication, String previousSid) {
+    }
+
+    default void localTrackSubscribed(LocalTrack track) {
+    }
+
+    default void trackPublished(
+            RemoteTrackPublication publication, RemoteParticipant participant) {
+    }
+
+    default void trackUnpublished(
+            RemoteTrackPublication publication, RemoteParticipant participant) {
+    }
+
+    default void trackSubscribed(
+            RemoteTrack track,
+            RemoteTrackPublication publication,
+            RemoteParticipant participant) {
+    }
+
+    default void trackUnsubscribed(
+            RemoteTrack track,
+            RemoteTrackPublication publication,
+            RemoteParticipant participant) {
+    }
+
+    default void trackSubscriptionFailed(
+            RemoteParticipant participant, String trackSid, String error) {
+    }
+
+    default void trackMuted(Participant participant, TrackPublication publication) {
+    }
+
+    default void trackUnmuted(Participant participant, TrackPublication publication) {
+    }
+
+    default void activeSpeakersChanged(List<Participant> activeSpeakers) {
+    }
+
+    default void participantMetadataChanged(
+            Participant participant, String oldMetadata, String newMetadata) {
+    }
+
+    default void participantNameChanged(
+            Participant participant, String oldName, String newName) {
+    }
+
+    default void participantAttributesChanged(
+            Participant participant, Map<String, String> changedAttributes) {
+    }
+
+    default void participantPermissionsChanged(Participant participant) {
+    }
+
+    default void connectionQualityChanged(Participant participant, ConnectionQuality quality) {
+    }
+
+    default void dataReceived(DataPacket packet) {
+    }
 }

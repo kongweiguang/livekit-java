@@ -3,6 +3,18 @@
  */
 package io.github.kongweiguang.livekit.rtc;
 
+import io.github.kongweiguang.livekit.rtc.data.DataPacket;
+import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
+import io.github.kongweiguang.livekit.rtc.participant.Participant;
+import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
+import io.github.kongweiguang.livekit.rtc.track.LocalTrack;
+import io.github.kongweiguang.livekit.rtc.track.LocalTrackPublication;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrack;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
+import io.github.kongweiguang.livekit.rtc.track.TrackPublication;
+import java.util.List;
+import java.util.Map;
+
 /**
  * Observer for room lifecycle and metadata events.
  *
@@ -48,5 +60,106 @@ public interface RoomListener {
 
     /** Called when the native layer delivers a refreshed token. */
     default void onTokenRefreshed(Room room) {
+    }
+
+    /** Called when a remote participant joins the room. */
+    default void onParticipantConnected(Room room, RemoteParticipant participant) {
+    }
+
+    /** Called when a remote participant leaves the room. */
+    default void onParticipantDisconnected(Room room, RemoteParticipant participant) {
+    }
+
+    /** Called when a remote participant becomes active. */
+    default void onParticipantActive(Room room, RemoteParticipant participant) {
+    }
+
+    /** Called when a local track publication is acknowledged by the server. */
+    default void onLocalTrackPublished(
+            Room room, LocalTrackPublication publication, LocalTrack track) {
+    }
+
+    /** Called when a local track publication is removed. */
+    default void onLocalTrackUnpublished(Room room, LocalTrackPublication publication) {
+    }
+
+    /** Called when a local publication is re-issued under a new SID after reconnect. */
+    default void onLocalTrackRepublished(
+            Room room, LocalTrackPublication publication, String previousSid) {
+    }
+
+    /** Called when the server reports the first subscription for a local track. */
+    default void onLocalTrackSubscribed(Room room, LocalTrack track) {
+    }
+
+    /** Called when a remote participant publishes a track publication. */
+    default void onTrackPublished(
+            Room room, RemoteTrackPublication publication, RemoteParticipant participant) {
+    }
+
+    /** Called when a remote publication is unpublished. */
+    default void onTrackUnpublished(
+            Room room, RemoteTrackPublication publication, RemoteParticipant participant) {
+    }
+
+    /** Called when a remote track is subscribed and its native handle is available. */
+    default void onTrackSubscribed(
+            Room room,
+            RemoteTrack track,
+            RemoteTrackPublication publication,
+            RemoteParticipant participant) {
+    }
+
+    /** Called when a subscribed remote track is unsubscribed. */
+    default void onTrackUnsubscribed(
+            Room room,
+            RemoteTrack track,
+            RemoteTrackPublication publication,
+            RemoteParticipant participant) {
+    }
+
+    /** Called when subscribing to a remote track fails. */
+    default void onTrackSubscriptionFailed(
+            Room room, RemoteParticipant participant, String trackSid, String error) {
+    }
+
+    /** Called when a local or remote track is muted. */
+    default void onTrackMuted(Room room, Participant participant, TrackPublication publication) {
+    }
+
+    /** Called when a local or remote track is unmuted. */
+    default void onTrackUnmuted(Room room, Participant participant, TrackPublication publication) {
+    }
+
+    /** Called with the current active speaker list. */
+    default void onActiveSpeakersChanged(Room room, List<Participant> activeSpeakers) {
+    }
+
+    /** Called when a participant's metadata changes. */
+    default void onParticipantMetadataChanged(
+            Room room, Participant participant, String oldMetadata, String newMetadata) {
+    }
+
+    /** Called when a participant's display name changes. */
+    default void onParticipantNameChanged(
+            Room room, Participant participant, String oldName, String newName) {
+    }
+
+    /** Called with the attributes that changed on a participant. */
+    default void onParticipantAttributesChanged(
+            Room room, Participant participant, Map<String, String> changedAttributes) {
+    }
+
+    /** Called when a participant's permissions change. */
+    default void onParticipantPermissionsChanged(Room room, Participant participant) {
+    }
+
+    /** Called when a participant's connection quality changes. */
+    default void onConnectionQualityChanged(
+            Room room, Participant participant, ConnectionQuality quality) {
+    }
+
+    /** Called when a user data packet is received from the room. */
+    default void onDataReceived(Room room, DataPacket packet) {
     }
 }

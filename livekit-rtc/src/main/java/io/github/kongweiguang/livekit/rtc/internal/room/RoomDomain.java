@@ -1,0 +1,1325 @@
+/*
+ * @author kongweiguang
+ */
+package io.github.kongweiguang.livekit.rtc.internal.room;
+
+import io.github.kongweiguang.livekit.rtc.ConnectException;
+import io.github.kongweiguang.livekit.rtc.ConnectionState;
+import io.github.kongweiguang.livekit.rtc.DisconnectReason;
+import io.github.kongweiguang.livekit.rtc.LiveKitException;
+import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.data.DataPacket;
+import io.github.kongweiguang.livekit.rtc.data.DataPacketKind;
+import io.github.kongweiguang.livekit.rtc.data.DataPublishOptions;
+import io.github.kongweiguang.livekit.rtc.internal.ffi.NativeBuffer;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ActiveSpeakersChanged;
+import io.github.kongweiguang.livekit.rtc.internal.proto.AttributesEntry;
+import io.github.kongweiguang.livekit.rtc.internal.proto.BufferInfo;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectCallback;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectionQualityChanged;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ConnectionStateChanged;
+import io.github.kongweiguang.livekit.rtc.internal.proto.DataPacketReceived;
+import io.github.kongweiguang.livekit.rtc.internal.proto.FfiEvent;
+import io.github.kongweiguang.livekit.rtc.internal.proto.FfiRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.FfiResponse;
+import io.github.kongweiguang.livekit.rtc.internal.proto.LocalTrackPublished;
+import io.github.kongweiguang.livekit.rtc.internal.proto.LocalTrackRepublished;
+import io.github.kongweiguang.livekit.rtc.internal.proto.LocalTrackSubscribed;
+import io.github.kongweiguang.livekit.rtc.internal.proto.LocalTrackUnpublished;
+import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedBuffer;
+import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedParticipant;
+import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedTrack;
+import io.github.kongweiguang.livekit.rtc.internal.proto.OwnedTrackPublication;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantActive;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantAttributesChanged;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantConnected;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantDisconnected;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantInfo;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantMetadataChanged;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantNameChanged;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantPermissionChanged;
+import io.github.kongweiguang.livekit.rtc.internal.proto.ParticipantsUpdated;
+import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataCallback;
+import io.github.kongweiguang.livekit.rtc.internal.proto.PublishDataRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.PublishTrackCallback;
+import io.github.kongweiguang.livekit.rtc.internal.proto.PublishTrackRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.SetLocalAttributesCallback;
+import io.github.kongweiguang.livekit.rtc.internal.proto.SetLocalAttributesRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.SetLocalMetadataCallback;
+import io.github.kongweiguang.livekit.rtc.internal.proto.SetLocalMetadataRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.SetLocalNameCallback;
+import io.github.kongweiguang.livekit.rtc.internal.proto.SetLocalNameRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.SetTrackSubscriptionPermissionsRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.TrackMuted;
+import io.github.kongweiguang.livekit.rtc.internal.proto.TrackPublished;
+import io.github.kongweiguang.livekit.rtc.internal.proto.TrackSubscribed;
+import io.github.kongweiguang.livekit.rtc.internal.proto.TrackSubscriptionFailed;
+import io.github.kongweiguang.livekit.rtc.internal.proto.TrackUnmuted;
+import io.github.kongweiguang.livekit.rtc.internal.proto.TrackUnpublished;
+import io.github.kongweiguang.livekit.rtc.internal.proto.TrackUnsubscribed;
+import io.github.kongweiguang.livekit.rtc.internal.proto.UnpublishTrackCallback;
+import io.github.kongweiguang.livekit.rtc.internal.proto.UnpublishTrackRequest;
+import io.github.kongweiguang.livekit.rtc.internal.proto.UserPacket;
+import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
+import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
+import io.github.kongweiguang.livekit.rtc.participant.Participant;
+import io.github.kongweiguang.livekit.rtc.participant.ParticipantSnapshot;
+import io.github.kongweiguang.livekit.rtc.participant.ParticipantState;
+import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
+import io.github.kongweiguang.livekit.rtc.track.LocalTrack;
+import io.github.kongweiguang.livekit.rtc.track.LocalTrackPublication;
+import io.github.kongweiguang.livekit.rtc.track.ParticipantTrackPermission;
+import io.github.kongweiguang.livekit.rtc.track.RemoteAudioTrack;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrack;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
+import io.github.kongweiguang.livekit.rtc.track.RemoteVideoTrack;
+import io.github.kongweiguang.livekit.rtc.track.Track;
+import io.github.kongweiguang.livekit.rtc.track.TrackKind;
+import io.github.kongweiguang.livekit.rtc.track.TrackPublication;
+import io.github.kongweiguang.livekit.rtc.track.TrackPublicationSnapshot;
+import io.github.kongweiguang.livekit.rtc.track.TrackPublishOptions;
+import io.github.kongweiguang.livekit.rtc.track.TrackSnapshot;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/**
+ * Room-scoped domain coordinator for participants, track publications, tracks,
+ * and data packets.
+ *
+ * <p>All domain mutations, event listener notifications, and async callback
+ * state transitions run on the room state machine's single serial lane. The
+ * native ordering guarantees publish callbacks arrive before
+ * {@code local_track_published} while {@code local_track_unpublished} arrives
+ * before unpublish callbacks; both directions are nevertheless handled
+ * idempotently so internal scheduling hops can never corrupt the publication
+ * map, track attachment, SID re-keying, or subscription futures.
+ */
+public final class RoomDomain implements RoomEventSink {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(RoomDomain.class);
+
+    private final Room room;
+    private final RoomSessionStateMachine state;
+    private final RoomEventNotifier notifier;
+
+    private final Map<String, RemoteParticipant> remoteParticipants = new LinkedHashMap<>();
+    private volatile Map<String, RemoteParticipant> remoteParticipantsView = Map.of();
+    private volatile LocalParticipant localParticipant;
+    private final Set<String> pendingLocalPublishedSids = new HashSet<>();
+    private final Set<String> pendingLocalSubscribedSids = new HashSet<>();
+
+    public RoomDomain(Room room, RoomSessionStateMachine state, RoomEventNotifier notifier) {
+        this.room = Objects.requireNonNull(room, "room");
+        this.state = Objects.requireNonNull(state, "state");
+        this.notifier = Objects.requireNonNull(notifier, "notifier");
+    }
+
+    // ------------------------------------------------------------------
+    // Public room views
+    // ------------------------------------------------------------------
+
+    public LocalParticipant localParticipant() {
+        LocalParticipant current = localParticipant;
+        if (current == null) {
+            throw new IllegalStateException(
+                    "cannot access local participant before connecting");
+        }
+        return current;
+    }
+
+    public Map<String, RemoteParticipant> remoteParticipants() {
+        return remoteParticipantsView;
+    }
+
+    // ------------------------------------------------------------------
+    // Connect snapshot and session teardown
+    // ------------------------------------------------------------------
+
+    @Override
+    public boolean onConnectResult(RoomStateAccess roomState, ConnectCallback.Result result) {
+        LocalParticipant newLocal = null;
+        List<RemoteParticipant> newRemotes = new ArrayList<>();
+        OwnedParticipant localOwned = result.getLocalParticipant();
+        long localHandle = localOwned.getHandle().getId();
+        if (localHandle != 0L) {
+            ParticipantSnapshot snapshot =
+                    DomainProtoMapping.participantSnapshot(localOwned.getInfo());
+            newLocal = new LocalParticipant(room, snapshot, localHandle);
+        }
+        for (int i = 0; i < result.getParticipantsCount(); i++) {
+            ConnectCallback.ParticipantWithTracks participantWithTracks =
+                    result.getParticipants(i);
+            OwnedParticipant owned = participantWithTracks.getParticipant();
+            long participantHandle = owned.getHandle().getId();
+            if (participantHandle == 0L) {
+                continue;
+            }
+            ParticipantSnapshot snapshot =
+                    DomainProtoMapping.participantSnapshot(owned.getInfo());
+            RemoteParticipant remote = new RemoteParticipant(room, snapshot, participantHandle);
+            for (int j = 0; j < participantWithTracks.getPublicationsCount(); j++) {
+                OwnedTrackPublication ownedPublication =
+                        participantWithTracks.getPublications(j);
+                long publicationHandle = ownedPublication.getHandle().getId();
+                if (publicationHandle == 0L) {
+                    continue;
+                }
+                TrackPublicationSnapshot publicationSnapshot =
+                        DomainProtoMapping.publicationSnapshot(ownedPublication.getInfo());
+                remote.putPublication(new RemoteTrackPublication(
+                        room, publicationSnapshot, publicationHandle));
+            }
+            newRemotes.add(remote);
+        }
+
+        this.localParticipant = newLocal;
+        for (RemoteParticipant remote : newRemotes) {
+            RemoteParticipant existing = remoteParticipants.get(remote.identity());
+            if (existing != null) {
+                LOGGER.warn("Ignoring duplicate initial remote participant {}",
+                        remote.identity());
+                closeParticipantHandles(remote);
+                continue;
+            }
+            remoteParticipants.put(remote.identity(), remote);
+        }
+        refreshRemoteView();
+        return true;
+    }
+
+    @Override
+    public void onSessionClosed(RoomStateAccess roomState, DisconnectReason reason) {
+        LocalParticipant currentLocal = this.localParticipant;
+        if (currentLocal != null) {
+            closeParticipantHandles(currentLocal);
+        }
+        for (RemoteParticipant remote : new ArrayList<>(remoteParticipants.values())) {
+            closeParticipantHandles(remote);
+        }
+        remoteParticipants.clear();
+        refreshRemoteView();
+        this.localParticipant = null;
+        pendingLocalPublishedSids.clear();
+        pendingLocalSubscribedSids.clear();
+    }
+
+    // ------------------------------------------------------------------
+    // Participant events
+    // ------------------------------------------------------------------
+
+    @Override
+    public boolean onParticipantConnected(RoomStateAccess roomState, ParticipantConnected event) {
+        OwnedParticipant owned = event.getInfo();
+        long handleId = owned.getHandle().getId();
+        if (handleId == 0L) {
+            return false;
+        }
+        ParticipantSnapshot snapshot = DomainProtoMapping.participantSnapshot(owned.getInfo());
+        if (remoteParticipants.containsKey(snapshot.identity())) {
+            LOGGER.warn("Ignoring duplicate participant_connected for identity {}",
+                    snapshot.identity());
+            return false;
+        }
+        RemoteParticipant participant = new RemoteParticipant(room, snapshot, handleId);
+        remoteParticipants.put(snapshot.identity(), participant);
+        refreshRemoteView();
+        notifier.participantConnected(participant);
+        return true;
+    }
+
+    @Override
+    public boolean onParticipantDisconnected(
+            RoomStateAccess roomState, ParticipantDisconnected event) {
+        String identity = event.getParticipantIdentity();
+        RemoteParticipant participant = remoteParticipants.remove(identity);
+        if (participant == null) {
+            LOGGER.debug("participant_disconnected for untracked identity {}", identity);
+            return true;
+        }
+        participant.updateDisconnectReason(
+                RoomProtoMapping.disconnectReason(event.getDisconnectReason()));
+        for (RemoteTrackPublication publication : participant.trackPublications().values()) {
+            publication.markUnsubscribed();
+        }
+        refreshRemoteView();
+        closeParticipantHandles(participant);
+        notifier.participantDisconnected(participant);
+        return true;
+    }
+
+    @Override
+    public boolean onParticipantActive(RoomStateAccess roomState, ParticipantActive event) {
+        RemoteParticipant participant = remoteParticipants.get(event.getParticipantIdentity());
+        if (participant == null) {
+            LOGGER.debug("participant_active for untracked identity {}",
+                    event.getParticipantIdentity());
+            return true;
+        }
+        participant.updateState(ParticipantState.ACTIVE);
+        notifier.participantActive(participant);
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Local publication events and callbacks
+    // ------------------------------------------------------------------
+
+    @Override
+    public boolean onLocalTrackPublished(RoomStateAccess roomState, LocalTrackPublished event) {
+        String sid = event.getTrackSid();
+        LocalParticipant local = localParticipant;
+        LocalTrackPublication publication = local == null ? null : local.getPublication(sid);
+        if (publication == null) {
+            pendingLocalPublishedSids.add(sid);
+            return true;
+        }
+        handleLocalTrackPublished(publication);
+        return true;
+    }
+
+    @Override
+    public boolean onLocalTrackUnpublished(RoomStateAccess roomState, LocalTrackUnpublished event) {
+        retireLocalPublication(event.getPublicationSid());
+        return true;
+    }
+
+    @Override
+    public boolean onLocalTrackRepublished(
+            RoomStateAccess roomState, LocalTrackRepublished event) {
+        String previousSid = event.getPreviousSid();
+        LocalParticipant local = localParticipant;
+        if (local == null) {
+            return true;
+        }
+        LocalTrackPublication publication = local.removePublication(previousSid);
+        if (publication == null) {
+            LOGGER.debug("local_track_republished for untracked publication sid {}", previousSid);
+            return true;
+        }
+        TrackPublicationSnapshot snapshot =
+                DomainProtoMapping.publicationSnapshot(event.getInfo());
+        publication.applyInfo(snapshot);
+        local.putPublication(publication);
+        LocalTrack track = publication.track();
+        if (track != null) {
+            track.updateSid(publication.sid());
+            track.attachRoom(room);
+        }
+        notifier.localTrackRepublished(publication, previousSid);
+        return true;
+    }
+
+    @Override
+    public boolean onLocalTrackSubscribed(RoomStateAccess roomState, LocalTrackSubscribed event) {
+        String sid = event.getTrackSid();
+        LocalParticipant local = localParticipant;
+        LocalTrackPublication publication = local == null ? null : local.getPublication(sid);
+        if (publication == null) {
+            pendingLocalSubscribedSids.add(sid);
+            return true;
+        }
+        handleLocalTrackSubscribed(publication);
+        return true;
+    }
+
+    private void handleLocalTrackPublished(LocalTrackPublication publication) {
+        LocalTrack track = publication.track();
+        if (track != null) {
+            track.attachRoom(room);
+        }
+        if (publication.markPublishEventEmitted()) {
+            notifier.localTrackPublished(publication, track);
+        }
+    }
+
+    private void handleLocalTrackSubscribed(LocalTrackPublication publication) {
+        publication.completeFirstSubscription();
+        if (publication.markSubscriptionEventEmitted()) {
+            notifier.localTrackSubscribed(publication.track());
+        }
+    }
+
+    private boolean retireLocalPublication(String sid) {
+        LocalParticipant local = localParticipant;
+        if (local == null) {
+            return false;
+        }
+        LocalTrackPublication publication = local.removePublication(sid);
+        if (publication == null) {
+            LOGGER.debug("local_track_unpublished for untracked publication sid {}", sid);
+            return false;
+        }
+        LocalTrack track = publication.track();
+        if (track != null) {
+            track.detachRoom();
+        }
+        publication.failFirstSubscription(
+                new LiveKitException("Track was unpublished before subscription"));
+        if (track != null) {
+            closeQuietly(track::closeNativeHandle);
+        }
+        closeQuietly(publication::closeNativeHandle);
+        try {
+            notifier.localTrackUnpublished(publication);
+        } finally {
+            publication.clearTrack();
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Remote publication and track events
+    // ------------------------------------------------------------------
+
+    @Override
+    public boolean onTrackPublished(RoomStateAccess roomState, TrackPublished event) {
+        String identity = event.getParticipantIdentity();
+        RemoteParticipant participant = remoteParticipants.get(identity);
+        if (participant == null) {
+            LOGGER.debug("track_published for untracked participant {}", identity);
+            return false;
+        }
+        OwnedTrackPublication owned = event.getPublication();
+        long handleId = owned.getHandle().getId();
+        if (handleId == 0L) {
+            return false;
+        }
+        TrackPublicationSnapshot snapshot = DomainProtoMapping.publicationSnapshot(owned.getInfo());
+        RemoteTrackPublication publication = new RemoteTrackPublication(room, snapshot, handleId);
+        RemoteTrackPublication existing = participant.getPublication(publication.sid());
+        if (existing != null) {
+            closePublicationHandles(existing);
+        }
+        participant.putPublication(publication);
+        notifier.trackPublished(publication, participant);
+        return true;
+    }
+
+    @Override
+    public boolean onTrackUnpublished(RoomStateAccess roomState, TrackUnpublished event) {
+        String identity = event.getParticipantIdentity();
+        String sid = event.getPublicationSid();
+        RemoteParticipant participant = remoteParticipants.get(identity);
+        if (participant == null) {
+            LOGGER.debug("track_unpublished for untracked participant {}", identity);
+            return true;
+        }
+        RemoteTrackPublication publication = participant.removePublication(sid);
+        if (publication == null) {
+            LOGGER.debug("track_unpublished for untracked publication sid {}", sid);
+            return true;
+        }
+        publication.markUnsubscribed();
+        closePublicationHandles(publication);
+        notifier.trackUnpublished(publication, participant);
+        return true;
+    }
+
+    @Override
+    public boolean onTrackSubscribed(RoomStateAccess roomState, TrackSubscribed event) {
+        String identity = event.getParticipantIdentity();
+        RemoteParticipant participant = remoteParticipants.get(identity);
+        OwnedTrack owned = event.getTrack();
+        long handleId = owned.getHandle().getId();
+        TrackSnapshot snapshot = DomainProtoMapping.trackSnapshot(owned.getInfo());
+        if (participant == null) {
+            LOGGER.debug("track_subscribed for untracked participant {}", identity);
+            return false;
+        }
+        RemoteTrackPublication publication = participant.getPublication(snapshot.sid());
+        if (publication == null) {
+            LOGGER.debug("track_subscribed for untracked publication sid {}", snapshot.sid());
+            return false;
+        }
+        if (handleId == 0L || snapshot.kind() == TrackKind.UNKNOWN) {
+            return false;
+        }
+        RemoteTrack track = snapshot.kind() == TrackKind.AUDIO
+                ? new RemoteAudioTrack(room, snapshot, handleId)
+                : new RemoteVideoTrack(room, snapshot, handleId);
+        RemoteTrack previous = publication.track();
+        if (previous != null) {
+            previous.detachRoom();
+            closeQuietly(previous::closeNativeHandle);
+        }
+        publication.updateTrack(track);
+        publication.markSubscribed();
+        track.attachRoom(room);
+        notifier.trackSubscribed(track, publication, participant);
+        return true;
+    }
+
+    @Override
+    public boolean onTrackUnsubscribed(RoomStateAccess roomState, TrackUnsubscribed event) {
+        String identity = event.getParticipantIdentity();
+        String sid = event.getTrackSid();
+        RemoteParticipant participant = remoteParticipants.get(identity);
+        RemoteTrackPublication publication = participant == null
+                ? null
+                : participant.getPublication(sid);
+        if (participant == null || publication == null) {
+            LOGGER.debug("track_unsubscribed for untracked participant {} or publication {}",
+                    identity, sid);
+            return true;
+        }
+        RemoteTrack track = publication.track();
+        publication.clearTrack();
+        publication.markUnsubscribed();
+        if (track == null) {
+            return true;
+        }
+        track.detachRoom();
+        closeQuietly(track::closeNativeHandle);
+        notifier.trackUnsubscribed(track, publication, participant);
+        return true;
+    }
+
+    @Override
+    public boolean onTrackSubscriptionFailed(
+            RoomStateAccess roomState, TrackSubscriptionFailed event) {
+        RemoteParticipant participant = remoteParticipants.get(event.getParticipantIdentity());
+        if (participant != null) {
+            notifier.trackSubscriptionFailed(
+                    participant, event.getTrackSid(), event.getError());
+        } else {
+            LOGGER.debug("track_subscription_failed for untracked participant {}",
+                    event.getParticipantIdentity());
+        }
+        return true;
+    }
+
+    @Override
+    public boolean onTrackMuted(RoomStateAccess roomState, TrackMuted event) {
+        applyTrackMuted(event.getParticipantIdentity(), event.getTrackSid(), true);
+        return true;
+    }
+
+    @Override
+    public boolean onTrackUnmuted(RoomStateAccess roomState, TrackUnmuted event) {
+        applyTrackMuted(event.getParticipantIdentity(), event.getTrackSid(), false);
+        return true;
+    }
+
+    private void applyTrackMuted(String identity, String trackSid, boolean muted) {
+        Participant participant = retrieveParticipant(identity);
+        TrackPublication publication =
+                participant == null ? null : findPublication(participant, trackSid);
+        if (participant == null || publication == null) {
+            LOGGER.debug("track mute event for untracked participant {} or publication {}",
+                    identity, trackSid);
+            return;
+        }
+        publication.updateMuted(muted);
+        Track track = publication.track();
+        if (track != null) {
+            track.updateMuted(muted);
+        }
+        if (muted) {
+            notifier.trackMuted(participant, publication);
+        } else {
+            notifier.trackUnmuted(participant, publication);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Participant property/quality/speaker events
+    // ------------------------------------------------------------------
+
+    @Override
+    public boolean onActiveSpeakersChanged(
+            RoomStateAccess roomState, ActiveSpeakersChanged event) {
+        List<Participant> speakers = new ArrayList<>(event.getParticipantIdentitiesCount());
+        for (String identity : event.getParticipantIdentitiesList()) {
+            Participant participant = retrieveParticipant(identity);
+            if (participant != null) {
+                speakers.add(participant);
+            } else {
+                LOGGER.debug("active_speakers_changed for untracked identity {}", identity);
+            }
+        }
+        notifier.activeSpeakersChanged(List.copyOf(speakers));
+        return true;
+    }
+
+    @Override
+    public boolean onParticipantMetadataChanged(
+            RoomStateAccess roomState, ParticipantMetadataChanged event) {
+        Participant participant = retrieveParticipant(event.getParticipantIdentity());
+        if (participant == null) {
+            LOGGER.debug("participant_metadata_changed for untracked identity {}",
+                    event.getParticipantIdentity());
+            return true;
+        }
+        String oldMetadata = participant.metadata();
+        String newMetadata = event.getMetadata();
+        participant.updateMetadata(newMetadata);
+        notifier.participantMetadataChanged(participant, oldMetadata, newMetadata);
+        return true;
+    }
+
+    @Override
+    public boolean onParticipantNameChanged(
+            RoomStateAccess roomState, ParticipantNameChanged event) {
+        Participant participant = retrieveParticipant(event.getParticipantIdentity());
+        if (participant == null) {
+            LOGGER.debug("participant_name_changed for untracked identity {}",
+                    event.getParticipantIdentity());
+            return true;
+        }
+        String oldName = participant.name();
+        String newName = event.getName();
+        participant.updateName(newName);
+        notifier.participantNameChanged(participant, oldName, newName);
+        return true;
+    }
+
+    @Override
+    public boolean onParticipantAttributesChanged(
+            RoomStateAccess roomState, ParticipantAttributesChanged event) {
+        Participant participant = retrieveParticipant(event.getParticipantIdentity());
+        if (participant == null) {
+            LOGGER.debug("participant_attributes_changed for untracked identity {}",
+                    event.getParticipantIdentity());
+            return true;
+        }
+        Map<String, String> full = new LinkedHashMap<>();
+        for (AttributesEntry entry : event.getAttributesList()) {
+            full.put(entry.getKey(), entry.getValue());
+        }
+        Map<String, String> changed = new LinkedHashMap<>();
+        for (AttributesEntry entry : event.getChangedAttributesList()) {
+            changed.put(entry.getKey(), entry.getValue());
+        }
+        participant.updateAttributes(full);
+        notifier.participantAttributesChanged(
+                participant, Collections.unmodifiableMap(changed));
+        return true;
+    }
+
+    @Override
+    public boolean onParticipantPermissionChanged(
+            RoomStateAccess roomState, ParticipantPermissionChanged event) {
+        Participant participant = retrieveParticipant(event.getParticipantIdentity());
+        if (participant == null) {
+            LOGGER.debug("participant_permission_changed for untracked identity {}",
+                    event.getParticipantIdentity());
+            return true;
+        }
+        notifier.participantPermissionsChanged(participant);
+        return true;
+    }
+
+    @Override
+    public boolean onConnectionQualityChanged(
+            RoomStateAccess roomState, ConnectionQualityChanged event) {
+        Participant participant = retrieveParticipant(event.getParticipantIdentity());
+        if (participant == null) {
+            LOGGER.debug("connection_quality_changed for untracked identity {}",
+                    event.getParticipantIdentity());
+            return true;
+        }
+        ConnectionQuality quality = DomainProtoMapping.connectionQuality(event.getQuality());
+        participant.updateConnectionQuality(quality);
+        notifier.connectionQualityChanged(participant, quality);
+        return true;
+    }
+
+    @Override
+    public boolean onParticipantsUpdated(RoomStateAccess roomState, ParticipantsUpdated event) {
+        for (ParticipantInfo info : event.getParticipantsList()) {
+            Participant participant = retrieveParticipant(info.getIdentity());
+            if (participant != null) {
+                participant.applyInfo(DomainProtoMapping.participantSnapshot(info));
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public boolean onConnectionStateChanged(
+            RoomStateAccess roomState, ConnectionStateChanged event) {
+        if (RoomProtoMapping.connectionState(event.getState())
+                == ConnectionState.DISCONNECTED) {
+            for (RemoteParticipant participant : remoteParticipants.values()) {
+                for (RemoteTrackPublication publication : participant.trackPublications().values()) {
+                    publication.markUnsubscribed();
+                }
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Data packets
+    // ------------------------------------------------------------------
+
+    @Override
+    public boolean onDataPacketReceived(RoomStateAccess roomState, DataPacketReceived event) {
+        if (!event.hasUser()) {
+            // SIP DTMF packets belong to Phase 5A and carry no owned handle.
+            return true;
+        }
+        UserPacket user = event.getUser();
+        OwnedBuffer owned = user.getData();
+        long handleId = owned.getHandle().getId();
+        try {
+            BufferInfo info = owned.getData();
+            long dataPtr = info.getDataPtr();
+            long dataLen = info.getDataLen();
+            if (dataLen < 0L || dataLen > Integer.MAX_VALUE) {
+                LOGGER.warn("Ignoring data_packet_received with out-of-range length {}", dataLen);
+                return true;
+            }
+            byte[] payload = roomState.runtime().readMemory(dataPtr, (int) dataLen);
+            DataPacketKind kind = DomainProtoMapping.dataPacketKind(event.getKind());
+            String identity = event.getParticipantIdentity();
+            RemoteParticipant sender = identity == null || identity.isEmpty()
+                    ? null
+                    : remoteParticipants.get(identity);
+            String topic = user.hasTopic() ? user.getTopic() : null;
+            notifier.dataReceived(new DataPacket(payload, kind, sender, topic));
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to process incoming data packet", t);
+        } finally {
+            if (handleId != 0L) {
+                roomState.runtime().dropHandle(handleId);
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Local participant operations
+    // ------------------------------------------------------------------
+
+    public CompletableFuture<LocalTrackPublication> publishTrack(
+            LocalTrack track, TrackPublishOptions options) {
+        LocalParticipant local = localParticipant;
+        if (local == null || !state.isConnected()) {
+            return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
+        }
+        long generation = state.generation();
+        FfiRuntime runtime = state.runtime();
+        CompletableFuture<LocalTrackPublication> caller = new CompletableFuture<>();
+        CompletableFuture<FfiEvent> pending;
+        try {
+            pending = local.withNativeHandle(localHandle -> track.withNativeHandle(trackHandle ->
+                    runtime.sendAsyncRequest(
+                            asyncId -> FfiRequest.newBuilder()
+                                    .setPublishTrack(PublishTrackRequest.newBuilder()
+                                            .setLocalParticipantHandle(localHandle)
+                                            .setTrackHandle(trackHandle)
+                                            .setOptions(DomainProtoMapping.toProto(options))
+                                            .setRequestAsyncId(asyncId)
+                                            .buildPartial())
+                                    .buildPartial(),
+                            FfiEvent.MessageCase.PUBLISH_TRACK,
+                            response -> response.getPublishTrack().getAsyncId(),
+                            event -> event,
+                            event -> runtime.dropOwnedHandles(event))));
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(new LiveKitException(
+                    "Failed to publish track: " + messageOf(t), t));
+        }
+        pending.whenComplete((event, error) -> state.executeOnLane(
+                () -> completePublishTrack(caller, generation, local, track, event, error)));
+        caller.whenComplete((ignored, error) -> {
+            if (caller.isCancelled()) {
+                pending.cancel(false);
+            }
+        });
+        return caller;
+    }
+
+    private void completePublishTrack(
+            CompletableFuture<LocalTrackPublication> caller,
+            long generation,
+            LocalParticipant local,
+            LocalTrack track,
+            FfiEvent event,
+            Throwable error) {
+        if (error instanceof CancellationException) {
+            return;
+        }
+        if (caller.isCancelled()) {
+            if (event != null) {
+                state.runtime().dropOwnedHandles(event);
+            }
+            return;
+        }
+        if (error != null) {
+            Throwable cause = unwrap(error);
+            caller.completeExceptionally(
+                    new LiveKitException("Failed to publish track: " + messageOf(cause), cause));
+            return;
+        }
+        if (!isSessionActive(generation) || localParticipant != local) {
+            if (event != null) {
+                state.runtime().dropOwnedHandles(event);
+            }
+            caller.completeExceptionally(
+                    new LiveKitException("Room session closed while publishing track"));
+            return;
+        }
+        PublishTrackCallback callback = event.getPublishTrack();
+        if (callback.hasError() && !callback.getError().isEmpty()) {
+            state.runtime().dropOwnedHandles(event);
+            caller.completeExceptionally(
+                    new LiveKitException("Failed to publish track: " + callback.getError()));
+            return;
+        }
+        if (!callback.hasPublication()) {
+            state.runtime().dropOwnedHandles(event);
+            caller.completeExceptionally(new LiveKitException(
+                    "PublishTrackCallback did not include a publication"));
+            return;
+        }
+        OwnedTrackPublication owned = callback.getPublication();
+        long handleId = owned.getHandle().getId();
+        if (handleId == 0L) {
+            caller.completeExceptionally(new LiveKitException(
+                    "PublishTrackCallback included an invalid publication handle"));
+            return;
+        }
+        TrackPublicationSnapshot snapshot =
+                DomainProtoMapping.publicationSnapshot(owned.getInfo());
+        LocalTrackPublication publication;
+        try {
+            publication = new LocalTrackPublication(room, snapshot, handleId);
+        } catch (Throwable t) {
+            state.runtime().dropHandle(handleId);
+            caller.completeExceptionally(
+                    new LiveKitException("Failed to adopt published track handle", t));
+            return;
+        }
+        publication.updateTrack(track);
+        track.updateSid(publication.sid());
+        LocalTrackPublication existing = local.getPublication(publication.sid());
+        if (existing != null && existing != publication) {
+            closePublicationHandles(existing);
+        }
+        local.putPublication(publication);
+        if (pendingLocalPublishedSids.remove(publication.sid())) {
+            handleLocalTrackPublished(publication);
+        }
+        if (pendingLocalSubscribedSids.remove(publication.sid())) {
+            handleLocalTrackSubscribed(publication);
+        }
+        caller.complete(publication);
+    }
+
+    public CompletableFuture<Void> unpublishTrack(String trackSid) {
+        LocalParticipant local = localParticipant;
+        if (local == null || !state.isConnected()) {
+            return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
+        }
+        long generation = state.generation();
+        FfiRuntime runtime = state.runtime();
+        CompletableFuture<Void> caller = new CompletableFuture<>();
+        CompletableFuture<FfiEvent> pending;
+        try {
+            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
+                    asyncId -> FfiRequest.newBuilder()
+                            .setUnpublishTrack(UnpublishTrackRequest.newBuilder()
+                                    .setLocalParticipantHandle(localHandle)
+                                    .setTrackSid(trackSid)
+                                    .setStopOnUnpublish(true)
+                                    .setRequestAsyncId(asyncId)
+                                    .buildPartial())
+                            .buildPartial(),
+                    FfiEvent.MessageCase.UNPUBLISH_TRACK,
+                    response -> response.getUnpublishTrack().getAsyncId(),
+                    event -> event,
+                    event -> runtime.dropOwnedHandles(event)));
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(new LiveKitException(
+                    "Failed to unpublish track: " + messageOf(t), t));
+        }
+        pending.whenComplete((event, error) -> state.executeOnLane(
+                () -> completeUnpublishTrack(caller, generation, trackSid, event, error)));
+        return caller;
+    }
+
+    private void completeUnpublishTrack(
+            CompletableFuture<Void> caller,
+            long generation,
+            String trackSid,
+            FfiEvent event,
+            Throwable error) {
+        if (error instanceof CancellationException) {
+            return;
+        }
+        if (error != null) {
+            if (!caller.isCancelled()) {
+                Throwable cause = unwrap(error);
+                caller.completeExceptionally(new LiveKitException(
+                        "Failed to unpublish track: " + messageOf(cause), cause));
+            }
+            return;
+        }
+        if (!caller.isCancelled() && !isSessionActive(generation)) {
+            caller.completeExceptionally(
+                    new LiveKitException("Room session closed while unpublishing track"));
+            return;
+        }
+        UnpublishTrackCallback callback = event.getUnpublishTrack();
+        if (callback.hasError() && !callback.getError().isEmpty()) {
+            if (!caller.isCancelled()) {
+                caller.completeExceptionally(new LiveKitException(
+                        "Failed to unpublish track: " + callback.getError()));
+            }
+            return;
+        }
+        retireLocalPublication(trackSid);
+        caller.complete(null);
+    }
+
+    public CompletableFuture<Void> publishData(byte[] payload, DataPublishOptions options) {
+        Objects.requireNonNull(payload, "payload");
+        DataPublishOptions effective =
+                options == null ? DataPublishOptions.defaults() : options;
+        LocalParticipant local = localParticipant;
+        if (local == null || !state.isConnected()) {
+            return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
+        }
+        long generation = state.generation();
+        FfiRuntime runtime = state.runtime();
+        NativeBuffer buffer;
+        try {
+            buffer = runtime.allocateBuffer(payload);
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Failed to allocate data buffer", t));
+        }
+        BufferGuard guard = new BufferGuard(buffer);
+        long address = buffer.address();
+        int length = buffer.length();
+        CompletableFuture<Void> caller = new CompletableFuture<>();
+        CompletableFuture<FfiEvent> pending;
+        try {
+            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
+                    asyncId -> {
+                        PublishDataRequest.Builder request = PublishDataRequest.newBuilder()
+                                .setLocalParticipantHandle(localHandle)
+                                .setDataPtr(address)
+                                .setDataLen(length)
+                                .setReliable(effective.kind() == DataPacketKind.RELIABLE)
+                                .addAllDestinationIdentities(effective.destinationIdentities())
+                                .setRequestAsyncId(asyncId);
+                        if (effective.topic() != null) {
+                            request.setTopic(effective.topic());
+                        }
+                        return FfiRequest.newBuilder()
+                                .setPublishData(request.buildPartial())
+                                .buildPartial();
+                    },
+                    FfiEvent.MessageCase.PUBLISH_DATA,
+                    response -> response.getPublishData().getAsyncId(),
+                    event -> event,
+                    event -> {
+                        try {
+                            if (event != null) {
+                                runtime.dropOwnedHandles(event);
+                            }
+                        } finally {
+                            guard.close();
+                        }
+                    }));
+        } catch (Throwable t) {
+            guard.close();
+            return CompletableFuture.failedFuture(new LiveKitException(
+                    "Failed to publish data: " + messageOf(t), t));
+        }
+        pending.whenComplete((event, error) -> {
+            try {
+                state.executeOnLane(
+                        () -> completePublishData(caller, generation, guard, event, error));
+            } catch (Throwable t) {
+                guard.close();
+                if (!caller.isCancelled()) {
+                    caller.completeExceptionally(
+                            new LiveKitException("Failed to dispatch publish data callback", t));
+                }
+            }
+        });
+        caller.whenComplete((ignored, error) -> {
+            if (caller.isCancelled()) {
+                pending.cancel(false);
+            }
+        });
+        return caller;
+    }
+
+    private void completePublishData(
+            CompletableFuture<Void> caller,
+            long generation,
+            BufferGuard guard,
+            FfiEvent event,
+            Throwable error) {
+        if (error instanceof CancellationException) {
+            // The native callback has not arrived yet; PendingOperation's
+            // late-cancel cleanup owns closing the buffer when it does.
+            return;
+        }
+        if (caller.isCancelled()) {
+            guard.close();
+            return;
+        }
+        Throwable failure = null;
+        try {
+            if (error != null) {
+                Throwable cause = unwrap(error);
+                failure = new LiveKitException(
+                        "Failed to publish data: " + messageOf(cause), cause);
+            } else if (!isSessionActive(generation)) {
+                failure = new LiveKitException("Room session closed while publishing data");
+            } else {
+                PublishDataCallback callback = event.getPublishData();
+                if (callback.hasError() && !callback.getError().isEmpty()) {
+                    failure = new LiveKitException(
+                            "Failed to publish data: " + callback.getError());
+                }
+            }
+        } finally {
+            // Close before completing the caller future so observers of the
+            // completed future always see the native buffer released.
+            guard.close();
+        }
+        if (failure != null) {
+            caller.completeExceptionally(failure);
+        } else {
+            caller.complete(null);
+        }
+    }
+
+    public CompletableFuture<Void> setMetadata(String metadata) {
+        LocalParticipant local = localParticipant;
+        if (local == null || !state.isConnected()) {
+            return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
+        }
+        long generation = state.generation();
+        FfiRuntime runtime = state.runtime();
+        CompletableFuture<Void> caller = new CompletableFuture<>();
+        CompletableFuture<FfiEvent> pending;
+        try {
+            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
+                    asyncId -> FfiRequest.newBuilder()
+                            .setSetLocalMetadata(SetLocalMetadataRequest.newBuilder()
+                                    .setLocalParticipantHandle(localHandle)
+                                    .setMetadata(metadata)
+                                    .setRequestAsyncId(asyncId)
+                                    .buildPartial())
+                            .buildPartial(),
+                    FfiEvent.MessageCase.SET_LOCAL_METADATA,
+                    response -> response.getSetLocalMetadata().getAsyncId(),
+                    event -> event,
+                    event -> runtime.dropOwnedHandles(event)));
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Failed to set metadata: " + messageOf(t), t));
+        }
+        pending.whenComplete((event, error) -> state.executeOnLane(
+                () -> completeSetLocal(caller, generation, "metadata", event, error,
+                        e -> {
+                            SetLocalMetadataCallback callback = e.getSetLocalMetadata();
+                            return callback.hasError() && !callback.getError().isEmpty()
+                                    ? callback.getError()
+                                    : null;
+                        })));
+        caller.whenComplete((ignored, error) -> {
+            if (caller.isCancelled()) {
+                pending.cancel(false);
+            }
+        });
+        return caller;
+    }
+
+    public CompletableFuture<Void> setName(String name) {
+        LocalParticipant local = localParticipant;
+        if (local == null || !state.isConnected()) {
+            return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
+        }
+        long generation = state.generation();
+        FfiRuntime runtime = state.runtime();
+        CompletableFuture<Void> caller = new CompletableFuture<>();
+        CompletableFuture<FfiEvent> pending;
+        try {
+            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
+                    asyncId -> FfiRequest.newBuilder()
+                            .setSetLocalName(SetLocalNameRequest.newBuilder()
+                                    .setLocalParticipantHandle(localHandle)
+                                    .setName(name)
+                                    .setRequestAsyncId(asyncId)
+                                    .buildPartial())
+                            .buildPartial(),
+                    FfiEvent.MessageCase.SET_LOCAL_NAME,
+                    response -> response.getSetLocalName().getAsyncId(),
+                    event -> event,
+                    event -> runtime.dropOwnedHandles(event)));
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Failed to set name: " + messageOf(t), t));
+        }
+        pending.whenComplete((event, error) -> state.executeOnLane(
+                () -> completeSetLocal(caller, generation, "name", event, error,
+                        e -> {
+                            SetLocalNameCallback callback = e.getSetLocalName();
+                            return callback.hasError() && !callback.getError().isEmpty()
+                                    ? callback.getError()
+                                    : null;
+                        })));
+        caller.whenComplete((ignored, error) -> {
+            if (caller.isCancelled()) {
+                pending.cancel(false);
+            }
+        });
+        return caller;
+    }
+
+    public CompletableFuture<Void> setAttributes(Map<String, String> attributes) {
+        Objects.requireNonNull(attributes, "attributes");
+        LocalParticipant local = localParticipant;
+        if (local == null || !state.isConnected()) {
+            return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
+        }
+        long generation = state.generation();
+        FfiRuntime runtime = state.runtime();
+        List<Map.Entry<String, String>> entries = new ArrayList<>();
+        for (Map.Entry<String, String> entry : attributes.entrySet()) {
+            entries.add(Map.entry(entry.getKey(), entry.getValue()));
+        }
+        CompletableFuture<Void> caller = new CompletableFuture<>();
+        CompletableFuture<FfiEvent> pending;
+        try {
+            pending = local.withNativeHandle(localHandle -> runtime.sendAsyncRequest(
+                    asyncId -> {
+                        SetLocalAttributesRequest.Builder request =
+                                SetLocalAttributesRequest.newBuilder()
+                                        .setLocalParticipantHandle(localHandle)
+                                        .setRequestAsyncId(asyncId);
+                        for (Map.Entry<String, String> entry : entries) {
+                            request.addAttributes(AttributesEntry.newBuilder()
+                                    .setKey(entry.getKey())
+                                    .setValue(entry.getValue())
+                                    .buildPartial());
+                        }
+                        return FfiRequest.newBuilder()
+                                .setSetLocalAttributes(request.buildPartial())
+                                .buildPartial();
+                    },
+                    FfiEvent.MessageCase.SET_LOCAL_ATTRIBUTES,
+                    response -> response.getSetLocalAttributes().getAsyncId(),
+                    event -> event,
+                    event -> runtime.dropOwnedHandles(event)));
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(
+                    new LiveKitException("Failed to set attributes: " + messageOf(t), t));
+        }
+        pending.whenComplete((event, error) -> state.executeOnLane(
+                () -> completeSetLocal(caller, generation, "attributes", event, error,
+                        e -> {
+                            SetLocalAttributesCallback callback = e.getSetLocalAttributes();
+                            return callback.hasError() && !callback.getError().isEmpty()
+                                    ? callback.getError()
+                                    : null;
+                        })));
+        caller.whenComplete((ignored, error) -> {
+            if (caller.isCancelled()) {
+                pending.cancel(false);
+            }
+        });
+        return caller;
+    }
+
+    private void completeSetLocal(
+            CompletableFuture<Void> caller,
+            long generation,
+            String field,
+            FfiEvent event,
+            Throwable error,
+            Function<FfiEvent, String> errorExtractor) {
+        if (error instanceof CancellationException) {
+            return;
+        }
+        if (caller.isCancelled()) {
+            return;
+        }
+        if (error != null) {
+            Throwable cause = unwrap(error);
+            caller.completeExceptionally(
+                    new LiveKitException("Failed to set " + field + ": " + messageOf(cause),
+                            cause));
+            return;
+        }
+        if (!isSessionActive(generation)) {
+            caller.completeExceptionally(
+                    new LiveKitException("Room session closed while setting " + field));
+            return;
+        }
+        String remoteError = errorExtractor.apply(event);
+        if (remoteError != null) {
+            caller.completeExceptionally(
+                    new LiveKitException("Failed to set " + field + ": " + remoteError));
+            return;
+        }
+        caller.complete(null);
+    }
+
+    public CompletableFuture<Void> setTrackSubscriptionPermissions(
+            boolean allowAllParticipants, List<ParticipantTrackPermission> permissions) {
+        LocalParticipant local = localParticipant;
+        if (local == null || !state.isConnected()) {
+            return CompletableFuture.failedFuture(new LiveKitException("Room is not connected"));
+        }
+        FfiRuntime runtime = state.runtime();
+        try {
+            local.withNativeHandle(localHandle -> {
+                SetTrackSubscriptionPermissionsRequest.Builder builder =
+                        SetTrackSubscriptionPermissionsRequest.newBuilder()
+                                .setLocalParticipantHandle(localHandle)
+                                .setAllParticipantsAllowed(allowAllParticipants);
+                for (ParticipantTrackPermission permission : permissions) {
+                    builder.addPermissions(
+                            io.github.kongweiguang.livekit.rtc.internal.proto
+                                    .ParticipantTrackPermission.newBuilder()
+                                    .setParticipantIdentity(permission.participantIdentity())
+                                    .setAllowAll(permission.allowAll())
+                                    .addAllAllowedTrackSids(permission.allowedTrackSids())
+                                    .buildPartial());
+                }
+                runtime.sendRequest(FfiRequest.newBuilder()
+                        .setSetTrackSubscriptionPermissions(builder.buildPartial())
+                        .buildPartial());
+                return null;
+            });
+            return CompletableFuture.completedFuture(null);
+        } catch (Throwable t) {
+            return CompletableFuture.failedFuture(new LiveKitException(
+                    "Failed to set track subscription permissions", t));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Shared helpers
+    // ------------------------------------------------------------------
+
+    private boolean isSessionActive(long generation) {
+        return state.generation() == generation
+                && state.isConnected()
+                && localParticipant != null;
+    }
+
+    private Participant retrieveParticipant(String identity) {
+        if (identity == null || identity.isEmpty()) {
+            return null;
+        }
+        LocalParticipant local = localParticipant;
+        if (local != null && identity.equals(local.identity())) {
+            return local;
+        }
+        return remoteParticipants.get(identity);
+    }
+
+    private static TrackPublication findPublication(Participant participant, String sid) {
+        if (participant instanceof LocalParticipant local) {
+            return local.getPublication(sid);
+        }
+        if (participant instanceof RemoteParticipant remote) {
+            return remote.getPublication(sid);
+        }
+        return null;
+    }
+
+    private void refreshRemoteView() {
+        remoteParticipantsView =
+                Collections.unmodifiableMap(new LinkedHashMap<>(remoteParticipants));
+    }
+
+    private void closeParticipantHandles(Participant participant) {
+        if (participant instanceof LocalParticipant local) {
+            for (LocalTrackPublication publication
+                    : new ArrayList<>(local.trackPublications().values())) {
+                closePublicationHandles(publication);
+            }
+        } else if (participant instanceof RemoteParticipant remote) {
+            for (RemoteTrackPublication publication
+                    : new ArrayList<>(remote.trackPublications().values())) {
+                closePublicationHandles(publication);
+            }
+        }
+        closeQuietly(participant::closeNativeHandle);
+    }
+
+    private void closePublicationHandles(TrackPublication publication) {
+        Track track = publication.track();
+        publication.clearTrack();
+        if (track != null) {
+            track.detachRoom();
+            closeQuietly(track::closeNativeHandle);
+        }
+        if (publication instanceof LocalTrackPublication localPublication) {
+            localPublication.failFirstSubscription(
+                    new LiveKitException("Room session closed"));
+        }
+        closeQuietly(publication::closeNativeHandle);
+    }
+
+    private static void closeQuietly(AutoCloseable closeable) {
+        if (closeable == null) {
+            return;
+        }
+        try {
+            closeable.close();
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to close domain resource", t);
+        }
+    }
+
+    private static Throwable unwrap(Throwable error) {
+        Throwable current = error;
+        while ((current instanceof CompletionException
+                || current instanceof ExecutionException)
+                && current.getCause() != null) {
+            current = current.getCause();
+        }
+        return current;
+    }
+
+    private static String messageOf(Throwable t) {
+        return t == null || t.getMessage() == null || t.getMessage().isEmpty()
+                ? String.valueOf(t)
+                : t.getMessage();
+    }
+
+    private static final class BufferGuard {
+
+        private final NativeBuffer buffer;
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        private BufferGuard(NativeBuffer buffer) {
+            this.buffer = buffer;
+        }
+
+        private void close() {
+            if (closed.compareAndSet(false, true)) {
+                buffer.close();
+            }
+        }
+    }
+}

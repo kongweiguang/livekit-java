@@ -3,13 +3,27 @@
  */
 package io.github.kongweiguang.livekit.rtc;
 
+import io.github.kongweiguang.livekit.rtc.data.DataPacket;
+import io.github.kongweiguang.livekit.rtc.internal.room.RoomDomain;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomEventNotifier;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomEventRouter;
+import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomSessionStateMachine;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomStateAccess;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import io.github.kongweiguang.livekit.rtc.participant.ConnectionQuality;
+import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
+import io.github.kongweiguang.livekit.rtc.participant.Participant;
+import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
+import io.github.kongweiguang.livekit.rtc.track.LocalTrack;
+import io.github.kongweiguang.livekit.rtc.track.LocalTrackPublication;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrack;
+import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
+import io.github.kongweiguang.livekit.rtc.track.TrackPublication;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -19,19 +33,28 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * A LiveKit room session: connection lifecycle, metadata properties and event
- * listener registration.
+ * A LiveKit room session: connection lifecycle, participants, tracks,
+ * publications, data packets, metadata properties and event listener
+ * registration.
  *
  * <p>The room owns a single native room handle per successful connection and
- * serializes every state transition and user callback on the runtime
- * application pool, preserving per-room event order while keeping the native
- * control dispatcher thread free of user code.
+ * serializes every state transition, domain projection update and user callback
+ * on the room's serial application lane, preserving per-room event order while
+ * keeping the native control dispatcher thread free of user code.
  */
 public final class Room implements AutoCloseable {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(Room.class);
 
+    static {
+        // Register the internal bridge from Room's static initializer so public
+        // subpackages can reach session hooks without internal types appearing
+        // on Room's public API.
+        RoomInternals.registerStateMachineResolver(Room::stateMachine);
+    }
+
     private final RoomSessionStateMachine stateMachine;
+    private final RoomDomain domain;
     private final CopyOnWriteArrayList<ListenerEntry> listeners = new CopyOnWriteArrayList<>();
 
     /** Creates a room backed by the process-wide FFI runtime. */
@@ -43,8 +66,12 @@ public final class Room implements AutoCloseable {
      * Internal constructor for deterministic tests with an isolated runtime.
      */
     Room(FfiRuntime runtime) {
-        this.stateMachine = new RoomSessionStateMachine(
-                Objects.requireNonNull(runtime, "runtime"), new Notifier());
+        Objects.requireNonNull(runtime, "runtime");
+        Notifier notifier = new Notifier();
+        this.stateMachine = new RoomSessionStateMachine(runtime, notifier);
+        this.domain = new RoomDomain(this, stateMachine, notifier);
+        this.stateMachine.bindDomain(domain);
+        this.stateMachine.eventRouter().register(domain);
     }
 
     // ------------------------------------------------------------------
@@ -81,6 +108,27 @@ public final class Room implements AutoCloseable {
 
     public ConnectionState connectionState() {
         return stateMachine.connectionState();
+    }
+
+    // ------------------------------------------------------------------
+    // Domain views
+    // ------------------------------------------------------------------
+
+    /**
+     * Returns the local participant.
+     *
+     * @throws IllegalStateException if the room is not connected
+     */
+    public LocalParticipant localParticipant() {
+        return domain.localParticipant();
+    }
+
+    /**
+     * Returns an unmodifiable snapshot of remote participants keyed by
+     * identity.
+     */
+    public Map<String, RemoteParticipant> remoteParticipants() {
+        return domain.remoteParticipants();
     }
 
     // ------------------------------------------------------------------
@@ -220,6 +268,177 @@ public final class Room implements AutoCloseable {
         });
     }
 
+    public AutoCloseable onParticipantConnected(Consumer<RemoteParticipant> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onParticipantConnected(Room room, RemoteParticipant participant) {
+                callback.accept(participant);
+            }
+        });
+    }
+
+    public AutoCloseable onParticipantDisconnected(Consumer<RemoteParticipant> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onParticipantDisconnected(Room room, RemoteParticipant participant) {
+                callback.accept(participant);
+            }
+        });
+    }
+
+    public AutoCloseable onLocalTrackPublished(
+            BiConsumer<LocalTrackPublication, LocalTrack> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onLocalTrackPublished(
+                    Room room, LocalTrackPublication publication, LocalTrack track) {
+                callback.accept(publication, track);
+            }
+        });
+    }
+
+    public AutoCloseable onLocalTrackUnpublished(Consumer<LocalTrackPublication> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onLocalTrackUnpublished(
+                    Room room, LocalTrackPublication publication) {
+                callback.accept(publication);
+            }
+        });
+    }
+
+    public AutoCloseable onLocalTrackSubscribed(Consumer<LocalTrack> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onLocalTrackSubscribed(Room room, LocalTrack track) {
+                callback.accept(track);
+            }
+        });
+    }
+
+    public AutoCloseable onTrackPublished(
+            BiConsumer<RemoteTrackPublication, RemoteParticipant> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onTrackPublished(
+                    Room room, RemoteTrackPublication publication, RemoteParticipant participant) {
+                callback.accept(publication, participant);
+            }
+        });
+    }
+
+    public AutoCloseable onTrackUnpublished(
+            BiConsumer<RemoteTrackPublication, RemoteParticipant> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onTrackUnpublished(
+                    Room room, RemoteTrackPublication publication, RemoteParticipant participant) {
+                callback.accept(publication, participant);
+            }
+        });
+    }
+
+    public AutoCloseable onTrackSubscribed(TrackSubscribedCallback callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onTrackSubscribed(
+                    Room room,
+                    RemoteTrack track,
+                    RemoteTrackPublication publication,
+                    RemoteParticipant participant) {
+                callback.onTrackSubscribed(track, publication, participant);
+            }
+        });
+    }
+
+    public AutoCloseable onTrackUnsubscribed(TrackUnsubscribedCallback callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onTrackUnsubscribed(
+                    Room room,
+                    RemoteTrack track,
+                    RemoteTrackPublication publication,
+                    RemoteParticipant participant) {
+                callback.onTrackUnsubscribed(track, publication, participant);
+            }
+        });
+    }
+
+    public AutoCloseable onTrackMuted(
+            BiConsumer<Participant, TrackPublication> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onTrackMuted(
+                    Room room, Participant participant, TrackPublication publication) {
+                callback.accept(participant, publication);
+            }
+        });
+    }
+
+    public AutoCloseable onTrackUnmuted(
+            BiConsumer<Participant, TrackPublication> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onTrackUnmuted(
+                    Room room, Participant participant, TrackPublication publication) {
+                callback.accept(participant, publication);
+            }
+        });
+    }
+
+    public AutoCloseable onActiveSpeakersChanged(Consumer<List<Participant>> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onActiveSpeakersChanged(Room room, List<Participant> activeSpeakers) {
+                callback.accept(activeSpeakers);
+            }
+        });
+    }
+
+    public AutoCloseable onParticipantPermissionsChanged(Consumer<Participant> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onParticipantPermissionsChanged(Room room, Participant participant) {
+                callback.accept(participant);
+            }
+        });
+    }
+
+    public AutoCloseable onConnectionQualityChanged(
+            BiConsumer<Participant, ConnectionQuality> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onConnectionQualityChanged(
+                    Room room, Participant participant, ConnectionQuality quality) {
+                callback.accept(participant, quality);
+            }
+        });
+    }
+
+    public AutoCloseable onDataReceived(Consumer<DataPacket> callback) {
+        Objects.requireNonNull(callback, "callback");
+        return addListener(new RoomListener() {
+            @Override
+            public void onDataReceived(Room room, DataPacket packet) {
+                callback.accept(packet);
+            }
+        });
+    }
+
     // ------------------------------------------------------------------
     // Testing / internal hooks
     // ------------------------------------------------------------------
@@ -229,25 +448,22 @@ public final class Room implements AutoCloseable {
         stateMachine.simulateScenario(scenario);
     }
 
-    /**
-     * Internal extension hook for later SDK phases to register typed domain
-     * event handlers without modifying the room state machine. Not intended
-     * for application use.
-     */
-    public RoomEventRouter eventRouter() {
+    /** Package-private extension hook retained for lifecycle tests. */
+    RoomEventRouter eventRouter() {
         return stateMachine.eventRouter();
     }
 
-    /**
-     * Internal read-mostly state view used by extension phases. Not intended
-     * for application use.
-     */
-    public RoomStateAccess stateAccess() {
+    /** Package-private read-only state view retained for lifecycle tests. */
+    RoomStateAccess stateAccess() {
         return stateMachine;
     }
 
     RoomSessionStateMachine stateMachine() {
         return stateMachine;
+    }
+
+    RoomDomain domain() {
+        return domain;
     }
 
     private void dispatch(Consumer<RoomListener> invoker) {
@@ -258,6 +474,24 @@ public final class Room implements AutoCloseable {
                 LOGGER.warn("Room listener threw an exception; listener isolated", t);
             }
         }
+    }
+
+    /** Ergonomic callback for {@link RoomListener#onTrackSubscribed}. */
+    @FunctionalInterface
+    public interface TrackSubscribedCallback {
+        void onTrackSubscribed(
+                RemoteTrack track,
+                RemoteTrackPublication publication,
+                RemoteParticipant participant);
+    }
+
+    /** Ergonomic callback for {@link RoomListener#onTrackUnsubscribed}. */
+    @FunctionalInterface
+    public interface TrackUnsubscribedCallback {
+        void onTrackUnsubscribed(
+                RemoteTrack track,
+                RemoteTrackPublication publication,
+                RemoteParticipant participant);
     }
 
     private final class Notifier implements RoomEventNotifier {
@@ -306,6 +540,136 @@ public final class Room implements AutoCloseable {
         @Override
         public void tokenRefreshed() {
             dispatch(listener -> listener.onTokenRefreshed(Room.this));
+        }
+
+        @Override
+        public void participantConnected(RemoteParticipant participant) {
+            dispatch(listener -> listener.onParticipantConnected(Room.this, participant));
+        }
+
+        @Override
+        public void participantDisconnected(RemoteParticipant participant) {
+            dispatch(listener -> listener.onParticipantDisconnected(Room.this, participant));
+        }
+
+        @Override
+        public void participantActive(RemoteParticipant participant) {
+            dispatch(listener -> listener.onParticipantActive(Room.this, participant));
+        }
+
+        @Override
+        public void localTrackPublished(LocalTrackPublication publication, LocalTrack track) {
+            dispatch(listener -> listener.onLocalTrackPublished(
+                    Room.this, publication, track));
+        }
+
+        @Override
+        public void localTrackUnpublished(LocalTrackPublication publication) {
+            dispatch(listener -> listener.onLocalTrackUnpublished(Room.this, publication));
+        }
+
+        @Override
+        public void localTrackRepublished(
+                LocalTrackPublication publication, String previousSid) {
+            dispatch(listener -> listener.onLocalTrackRepublished(
+                    Room.this, publication, previousSid));
+        }
+
+        @Override
+        public void localTrackSubscribed(LocalTrack track) {
+            dispatch(listener -> listener.onLocalTrackSubscribed(Room.this, track));
+        }
+
+        @Override
+        public void trackPublished(
+                RemoteTrackPublication publication, RemoteParticipant participant) {
+            dispatch(listener -> listener.onTrackPublished(
+                    Room.this, publication, participant));
+        }
+
+        @Override
+        public void trackUnpublished(
+                RemoteTrackPublication publication, RemoteParticipant participant) {
+            dispatch(listener -> listener.onTrackUnpublished(
+                    Room.this, publication, participant));
+        }
+
+        @Override
+        public void trackSubscribed(
+                RemoteTrack track,
+                RemoteTrackPublication publication,
+                RemoteParticipant participant) {
+            dispatch(listener -> listener.onTrackSubscribed(
+                    Room.this, track, publication, participant));
+        }
+
+        @Override
+        public void trackUnsubscribed(
+                RemoteTrack track,
+                RemoteTrackPublication publication,
+                RemoteParticipant participant) {
+            dispatch(listener -> listener.onTrackUnsubscribed(
+                    Room.this, track, publication, participant));
+        }
+
+        @Override
+        public void trackSubscriptionFailed(
+                RemoteParticipant participant, String trackSid, String error) {
+            dispatch(listener -> listener.onTrackSubscriptionFailed(
+                    Room.this, participant, trackSid, error));
+        }
+
+        @Override
+        public void trackMuted(Participant participant, TrackPublication publication) {
+            dispatch(listener -> listener.onTrackMuted(Room.this, participant, publication));
+        }
+
+        @Override
+        public void trackUnmuted(Participant participant, TrackPublication publication) {
+            dispatch(listener -> listener.onTrackUnmuted(Room.this, participant, publication));
+        }
+
+        @Override
+        public void activeSpeakersChanged(List<Participant> activeSpeakers) {
+            dispatch(listener -> listener.onActiveSpeakersChanged(Room.this, activeSpeakers));
+        }
+
+        @Override
+        public void participantMetadataChanged(
+                Participant participant, String oldMetadata, String newMetadata) {
+            dispatch(listener -> listener.onParticipantMetadataChanged(
+                    Room.this, participant, oldMetadata, newMetadata));
+        }
+
+        @Override
+        public void participantNameChanged(
+                Participant participant, String oldName, String newName) {
+            dispatch(listener -> listener.onParticipantNameChanged(
+                    Room.this, participant, oldName, newName));
+        }
+
+        @Override
+        public void participantAttributesChanged(
+                Participant participant, Map<String, String> changedAttributes) {
+            dispatch(listener -> listener.onParticipantAttributesChanged(
+                    Room.this, participant, changedAttributes));
+        }
+
+        @Override
+        public void participantPermissionsChanged(Participant participant) {
+            dispatch(listener -> listener.onParticipantPermissionsChanged(Room.this, participant));
+        }
+
+        @Override
+        public void connectionQualityChanged(
+                Participant participant, ConnectionQuality quality) {
+            dispatch(listener -> listener.onConnectionQualityChanged(
+                    Room.this, participant, quality));
+        }
+
+        @Override
+        public void dataReceived(DataPacket packet) {
+            dispatch(listener -> listener.onDataReceived(Room.this, packet));
         }
     }
 

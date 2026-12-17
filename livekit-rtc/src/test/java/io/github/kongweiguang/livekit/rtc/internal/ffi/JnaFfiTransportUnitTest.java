@@ -19,6 +19,32 @@ import org.junit.jupiter.api.Test;
 class JnaFfiTransportUnitTest {
 
     @Test
+    void nativeBufferAllocatesCopiesReadsAndClosesSafely() {
+        FakeLiveKitFfi fake = new FakeLiveKitFfi();
+        JnaFfiTransport transport = new JnaFfiTransport(fake);
+
+        NativeBuffer buffer = transport.allocateBuffer(new byte[] {1, 2, 3});
+        assertThat(buffer.length()).isEqualTo(3);
+        assertThat(buffer.address()).isNotZero();
+        assertThat(transport.readMemory(buffer.address(), 3)).containsExactly(1, 2, 3);
+        buffer.close();
+        buffer.close();
+        assertThatThrownBy(buffer::address).isInstanceOf(IllegalStateException.class);
+
+        NativeBuffer empty = transport.allocateBuffer(new byte[0]);
+        assertThat(empty.length()).isZero();
+        assertThat(empty.address()).isNotZero();
+        assertThat(transport.readMemory(empty.address(), 0)).isEmpty();
+        assertThat(transport.readMemory(0L, 0)).isEmpty();
+        empty.close();
+
+        assertThatThrownBy(() -> transport.readMemory(1L, -1))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> transport.readMemory(0L, 2))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void initializeEncodesRustBoolAsOneByte() {
         FakeLiveKitFfi trueFake = new FakeLiveKitFfi();
         JnaFfiTransport trueTransport = new JnaFfiTransport(trueFake);

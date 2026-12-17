@@ -263,15 +263,20 @@ class RoomLifecycleTest {
         assertThat(room.departureTimeout()).isEqualTo(Duration.ofSeconds(60));
         assertThat(room.emptyTimeout()).isEqualTo(Duration.ofSeconds(30));
 
-        awaitCondition("initial participant handles dropped",
-                () -> fake.liveHandles.size() == 1 && fake.liveHandles.contains(ROOM_HANDLE_A));
+        awaitCondition("initial participant and publication handles adopted",
+                () -> fake.liveHandles.containsAll(java.util.List.of(
+                        ROOM_HANDLE_A,
+                        LOCAL_PARTICIPANT_HANDLE,
+                        REMOTE_PARTICIPANT_HANDLE,
+                        REMOTE_PUBLICATION_HANDLE)));
 
-        // An unclaimed event carrying an owned handle is dropped in Phase 2A.
+        // A TrackPublished event for an unknown participant is rejected by the
+        // domain sink and its owned publication handle is dropped.
         long unclaimedPublicationHandle = 7007L;
         fake.trackHandle(unclaimedPublicationHandle);
         fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
                 .setTrackPublished(TrackPublished.newBuilder()
-                        .setParticipantIdentity("remote")
+                        .setParticipantIdentity("unknown-participant")
                         .setPublication(ownedTrackPublication(unclaimedPublicationHandle))
                         .buildPartial())
                 .buildPartial()));
@@ -713,10 +718,14 @@ class RoomLifecycleTest {
 
             fake.trackHandle(ROOM_HANDLE_A);
             fake.trackHandle(ROOM_HANDLE_B);
+            long localParticipantA = nextAuxHandle();
+            long localParticipantB = nextAuxHandle();
             fake.emit(connectResultEvent(asyncA, ROOM_HANDLE_A,
-                    roomInfo("sid-a", "room-a", "", 0, 0, 1, 0, 0L, false), nextAuxHandle(), List.of()));
+                    roomInfo("sid-a", "room-a", "", 0, 0, 1, 0, 0L, false),
+                    localParticipantA, List.of()));
             fake.emit(connectResultEvent(asyncB, ROOM_HANDLE_B,
-                    roomInfo("sid-b", "room-b", "", 0, 0, 1, 0, 0L, false), nextAuxHandle(), List.of()));
+                    roomInfo("sid-b", "room-b", "", 0, 0, 1, 0, 0L, false),
+                    localParticipantB, List.of()));
             connectA.get(5, TimeUnit.SECONDS);
             connectB.get(5, TimeUnit.SECONDS);
 
@@ -739,7 +748,10 @@ class RoomLifecycleTest {
             disconnectA.get(5, TimeUnit.SECONDS);
             assertThat(room.connectionState()).isEqualTo(ConnectionState.DISCONNECTED);
             assertThat(roomB.connectionState()).isEqualTo(ConnectionState.CONNECTED);
-            assertThat(fake.liveHandles).containsExactly(ROOM_HANDLE_B);
+            assertThat(fake.liveHandles).containsExactlyInAnyOrder(
+                    ROOM_HANDLE_B, localParticipantB);
+            assertThat(fake.liveHandles)
+                    .doesNotContain(ROOM_HANDLE_A, localParticipantA);
 
             fake.emit(roomEvent(ROOM_HANDLE_B, metadataEvent("b2")));
             assertThat(bLatch.await(5, TimeUnit.SECONDS)).isTrue();
@@ -949,7 +961,7 @@ class RoomLifecycleTest {
     @Test
     void runtimeShutdownHookDisconnectsActiveRoomBeforeDispose() throws Exception {
         connectWithBasicInfo(ROOM_HANDLE_A, "sid-shutdown");
-        assertThat(fake.liveHandles).containsExactly(ROOM_HANDLE_A);
+        assertThat(fake.liveHandles).contains(ROOM_HANDLE_A).hasSize(2);
 
         runtime.shutdown();
 
@@ -994,37 +1006,18 @@ class RoomLifecycleTest {
     }
 
     @Test
-    void extensionSinkClaimsOwnershipOfConnectAndEventHandles() throws Exception {
+    void extensionSinkClaimsOwnershipOfUnclaimedEventsAndSessionCleanupIsIdempotent()
+            throws Exception {
         List<FfiHandle> owned = new CopyOnWriteArrayList<>();
         AtomicBoolean sessionClosed = new AtomicBoolean();
         AutoCloseable registration = room.eventRouter().register(new RoomEventSink() {
             @Override
-            public boolean onConnectResult(RoomStateAccess state,
-                    ConnectCallback.Result result) {
-                owned.add(state.runtime().adoptHandle(
-                        result.getLocalParticipant().getHandle().getId()));
-                for (int i = 0; i < result.getParticipantsCount(); i++) {
-                    var participant = result.getParticipants(i);
-                    owned.add(state.runtime().adoptHandle(
-                            participant.getParticipant().getHandle().getId()));
-                    for (int j = 0; j < participant.getPublicationsCount(); j++) {
-                        owned.add(state.runtime().adoptHandle(
-                                participant.getPublications(j).getHandle().getId()));
-                    }
+            public boolean onTrackPublished(RoomStateAccess state, TrackPublished event) {
+                if (!"ext-participant".equals(event.getParticipantIdentity())) {
+                    return false;
                 }
-                return true;
-            }
-
-            @Override
-            public boolean onParticipantConnected(RoomStateAccess state,
-                    ParticipantConnected event) {
-                owned.add(state.runtime().adoptHandle(event.getInfo().getHandle().getId()));
-                return true;
-            }
-
-            @Override
-            public boolean onTrackSubscribed(RoomStateAccess state, TrackSubscribed event) {
-                owned.add(state.runtime().adoptHandle(event.getTrack().getHandle().getId()));
+                owned.add(state.runtime().adoptHandle(
+                        event.getPublication().getHandle().getId()));
                 return true;
             }
 
@@ -1050,31 +1043,36 @@ class RoomLifecycleTest {
                 List.of(new ParticipantHandles(
                         REMOTE_PARTICIPANT_HANDLE, List.of(REMOTE_PUBLICATION_HANDLE)))));
         connectFuture.get(5, TimeUnit.SECONDS);
-        assertThat(owned).hasSize(3);
+        assertThat(owned).isEmpty();
         assertThat(fake.liveHandles).containsExactlyInAnyOrder(
                 ROOM_HANDLE_A,
                 LOCAL_PARTICIPANT_HANDLE,
                 REMOTE_PARTICIPANT_HANDLE,
                 REMOTE_PUBLICATION_HANDLE);
 
-        long participantHandle = 5005L;
+        // Domain rejects unknown participants, so a later extension sink can claim
+        // the owned publication handle.
+        long extensionHandle = 5005L;
+        fake.trackHandle(extensionHandle);
+        fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
+                .setTrackPublished(TrackPublished.newBuilder()
+                        .setParticipantIdentity("ext-participant")
+                        .setPublication(ownedTrackPublication(extensionHandle))
+                        .buildPartial())
+                .buildPartial()));
+        awaitCondition("extension sink adopted publication handle", () -> owned.size() == 1);
+
+        // Built-in domain still owns normal participant/track events.
+        long participantHandle = 5006L;
         fake.trackHandle(participantHandle);
         fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
                 .setParticipantConnected(ParticipantConnected.newBuilder()
                         .setInfo(ownedParticipant(participantHandle))
                         .buildPartial())
                 .buildPartial()));
-        awaitCondition("sink adopted participant handle", () -> owned.size() == 4);
-
-        long trackHandle = 5006L;
-        fake.trackHandle(trackHandle);
-        fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
-                .setTrackSubscribed(TrackSubscribed.newBuilder()
-                        .setParticipantIdentity("remote")
-                        .setTrack(ownedTrack(trackHandle))
-                        .buildPartial())
-                .buildPartial()));
-        awaitCondition("sink adopted track handle", () -> owned.size() == 5);
+        awaitCondition("domain adopted participant handle",
+                () -> fake.liveHandles.contains(participantHandle));
+        assertThat(owned).hasSize(1);
 
         room.close();
         assertThat(sessionClosed).isTrue();

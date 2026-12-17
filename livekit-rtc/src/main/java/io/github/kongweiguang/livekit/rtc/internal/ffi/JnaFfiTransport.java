@@ -13,6 +13,7 @@ import io.github.kongweiguang.livekit.rtc.FfiException;
 import java.lang.ref.Reference;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -169,6 +170,40 @@ public final class JnaFfiTransport implements FfiTransport {
     }
 
     @Override
+    public NativeBuffer allocateBuffer(byte[] bytes) {
+        Objects.requireNonNull(bytes, "bytes");
+        if (disposed) {
+            throw new IllegalStateException("FfiTransport is already disposed");
+        }
+        int length = bytes.length;
+        // Match the request contract: Rust may form a slice from this pointer
+        // even when data_len is zero, so never allocate a zero-byte block.
+        Memory memory = new Memory(Math.max(1L, length));
+        if (length > 0) {
+            memory.write(0L, bytes, 0, length);
+        }
+        return new JnaNativeBuffer(memory, length);
+    }
+
+    @Override
+    public byte[] readMemory(long address, int length) {
+        if (length < 0) {
+            throw new IllegalArgumentException("length must be non-negative: " + length);
+        }
+        if (disposed) {
+            throw new IllegalStateException("FfiTransport is already disposed");
+        }
+        if (length == 0) {
+            return new byte[0];
+        }
+        if (address == 0L) {
+            throw new IllegalArgumentException(
+                    "Native address must be non-zero when reading " + length + " bytes");
+        }
+        return new Pointer(address).getByteArray(0, length);
+    }
+
+    @Override
     public boolean dropHandle(long handleId) {
         if (handleId == INVALID_HANDLE || disposed) {
             return false;
@@ -213,6 +248,39 @@ public final class JnaFfiTransport implements FfiTransport {
                     + " (handle " + Long.toUnsignedString(handleId) + ")");
         }
         return pointer.getByteArray(0, length);
+    }
+
+    /** JNA-backed {@link NativeBuffer}; the only place that closes {@link Memory}. */
+    private static final class JnaNativeBuffer implements NativeBuffer {
+
+        private final Memory memory;
+        private final int length;
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        private JnaNativeBuffer(Memory memory, int length) {
+            this.memory = memory;
+            this.length = length;
+        }
+
+        @Override
+        public long address() {
+            if (closed.get()) {
+                throw new IllegalStateException("NativeBuffer is already closed");
+            }
+            return Pointer.nativeValue(memory);
+        }
+
+        @Override
+        public int length() {
+            return length;
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                memory.close();
+            }
+        }
     }
 
     private void deliverNativeEvent(Pointer data, SizeT len) {

@@ -10,6 +10,7 @@ import io.github.kongweiguang.livekit.rtc.LiveKitException;
 import io.github.kongweiguang.livekit.rtc.PanicHandler;
 import io.github.kongweiguang.livekit.rtc.internal.ffi.FfiTransport;
 import io.github.kongweiguang.livekit.rtc.internal.ffi.JnaFfiTransport;
+import io.github.kongweiguang.livekit.rtc.internal.ffi.NativeBuffer;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiEvent;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiRequest;
 import io.github.kongweiguang.livekit.rtc.internal.proto.FfiResponse;
@@ -329,6 +330,21 @@ public final class FfiRuntime {
      */
     public SerialExecutor newSerialExecutor() {
         return new SerialExecutor(applicationExecutor);
+    }
+
+    /** Allocates a native buffer through the transport seam for async requests. */
+    public NativeBuffer allocateBuffer(byte[] bytes) {
+        return transport.allocateBuffer(bytes);
+    }
+
+    /** Copies bytes from native memory owned by an incoming event payload. */
+    public byte[] readMemory(long address, int length) {
+        return transport.readMemory(address, length);
+    }
+
+    /** Drops a single native handle id, logging failures without throwing. */
+    public void dropHandle(long handleId) {
+        dropRawHandle(handleId);
     }
 
     /** Drops every owned handle carried by an {@link FfiEvent}. */
@@ -711,7 +727,7 @@ public final class FfiRuntime {
     // Diagnostics for deterministic tests
     // ------------------------------------------------------------------
 
-    int pendingOperationCount() {
+    public int pendingOperationCount() {
         return pendingOperations.size();
     }
 

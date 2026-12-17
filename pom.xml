@@ -174,8 +174,8 @@
           <source>${maven.compiler.release}</source>
           <doclint>none</doclint>
           <quiet>true</quiet>
-          <!-- Generated protobuf sources are internal implementation details and carry no public Javadoc contract. -->
-          <excludePackageNames>io.github.kongweiguang.livekit.rtc.internal.proto</excludePackageNames>
+          <!-- Internal implementation packages are excluded from the public Javadoc artifact. -->
+          <excludePackageNames>io.github.kongweiguang.livekit.rtc.internal:io.github.kongweiguang.livekit.rtc.internal.*</excludePackageNames>
         </configuration>
         <executions>
           <execution>

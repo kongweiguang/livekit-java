@@ -80,6 +80,7 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
     private volatile RoomOptions options = RoomOptions.defaults();
 
     private volatile Session session;
+    private volatile RoomDomain domain;
     private ConnectAttempt pendingConnect;
     private CompletableFuture<String> firstSidFuture = new CompletableFuture<>();
 
@@ -278,6 +279,20 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
         return eventRouter;
     }
 
+    /** Binds the domain coordinator created alongside the public Room. */
+    public void bindDomain(RoomDomain domain) {
+        this.domain = Objects.requireNonNull(domain, "domain");
+    }
+
+    /** Domain coordinator bound by {@code Room}. */
+    public RoomDomain domain() {
+        RoomDomain current = this.domain;
+        if (current == null) {
+            throw new IllegalStateException("Room domain is not attached");
+        }
+        return current;
+    }
+
     // ------------------------------------------------------------------
     // RoomStateAccess
     // ------------------------------------------------------------------
@@ -456,17 +471,18 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
                 this.session = newSession;
             }
 
-            // Red Line 7 readiness handshake: must be sent before completing
-            // the caller's connect future.
-            sendReadyForRoomEvent(roomHandleId);
-
-            // Hand off initial participant/publication handles to a Phase 2B
-            // sink, or drop them so Phase 2A leaks nothing.
+            // Install the initial local/remote participant and publication
+            // snapshot BEFORE sending the readiness handshake so no event can
+            // observe a missing participant reference.
             boolean sinkHandled = eventRouter.dispatchConnectResult(this, result);
             if (!sinkHandled) {
                 runtime.dropOwnedHandlesExcept(event, roomHandleId);
             }
             participantHandlesResolved = true;
+
+            // Red Line 7 readiness handshake: must be sent before completing
+            // the caller's connect future.
+            sendReadyForRoomEvent(roomHandleId);
 
             if (callerFuture.isCancelled() || closed) {
                 throw new CancelledConnectException();
@@ -891,6 +907,11 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
                     current.roomHandleId, t);
         }
         try {
+            eventRouter.notifySessionClosed(this, DisconnectReason.UNKNOWN);
+        } catch (Throwable t) {
+            LOGGER.warn("Failed to clean up room domain during runtime shutdown", t);
+        }
+        try {
             current.resources.closeAll();
         } catch (Throwable t) {
             LOGGER.warn("Failed to close room resources during runtime shutdown", t);
@@ -1004,7 +1025,9 @@ public final class RoomSessionStateMachine implements RoomStateAccess {
         }
     }
 
-    private void executeOnLane(Runnable task) {
+    /** Runs a task on this room's single ordered serial lane. */
+    public void executeOnLane(Runnable task) {
+        Objects.requireNonNull(task, "task");
         if (Boolean.TRUE.equals(inLane.get())) {
             runLaneTask(task);
             return;

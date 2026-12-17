@@ -39,6 +39,26 @@ public interface FfiTransport {
     byte[] request(byte[] requestBytes);
 
     /**
+     * Allocates a native buffer holding a copy of {@code bytes} and keeps it
+     * alive until {@link NativeBuffer#close()}. Even an empty payload allocates
+     * a non-null, one-byte native block because Rust may construct a slice from
+     * the pointer for a zero-length payload.
+     */
+    default NativeBuffer allocateBuffer(byte[] bytes) {
+        throw new UnsupportedOperationException("allocateBuffer is not implemented by this transport");
+    }
+
+    /**
+     * Copies {@code length} bytes starting at a native address owned by the
+     * native runtime (for example an incoming {@code OwnedBuffer}).
+     * Length {@code 0} returns an empty array without dereferencing the
+     * address.
+     */
+    default byte[] readMemory(long address, int length) {
+        throw new UnsupportedOperationException("readMemory is not implemented by this transport");
+    }
+
+    /**
      * Drops a native handle. Returns {@code false} for handle id {@code 0} or
      * when the native runtime reports that the handle was already gone.
      */
