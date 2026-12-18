@@ -61,14 +61,14 @@ Native library resolution precedence:
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>livekit-rtc</artifactId>
-  <version>0.1.1</version>
+  <version>0.1.2</version>
 </dependency>
 
 <!-- Add exactly one platform classifier for your target OS/architecture. -->
 <dependency>
   <groupId>io.github.kongweiguang</groupId>
   <artifactId>livekit-rtc-natives</artifactId>
-  <version>0.1.1</version>
+  <version>0.1.2</version>
   <scope>runtime</scope>
   <classifier>windows-x86_64</classifier>
 </dependency>
@@ -78,8 +78,8 @@ Native library resolution precedence:
 
 ```kotlin
 dependencies {
-    implementation("io.github.kongweiguang:livekit-rtc:0.1.1")
-    runtimeOnly("io.github.kongweiguang:livekit-rtc-natives:0.1.1:windows-x86_64")
+    implementation("io.github.kongweiguang:livekit-rtc:0.1.2")
+    runtimeOnly("io.github.kongweiguang:livekit-rtc-natives:0.1.2:windows-x86_64")
 }
 ```
 
@@ -87,8 +87,8 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation 'io.github.kongweiguang:livekit-rtc:0.1.1'
-    runtimeOnly 'io.github.kongweiguang:livekit-rtc-natives:0.1.1:windows-x86_64'
+    implementation 'io.github.kongweiguang:livekit-rtc:0.1.2'
+    runtimeOnly 'io.github.kongweiguang:livekit-rtc-natives:0.1.2:windows-x86_64'
 }
 ```
 

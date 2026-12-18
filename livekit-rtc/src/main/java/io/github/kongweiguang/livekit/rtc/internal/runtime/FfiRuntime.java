@@ -1528,7 +1528,7 @@ public final class FfiRuntime {
     // Packaged metadata is authoritative; keep the fallback aligned with the reactor release.
     private static String resolveSdkVersion() {
         String version = FfiRuntime.class.getPackage().getImplementationVersion();
-        return (version == null || version.isBlank()) ? "0.1.1" : version;
+        return (version == null || version.isBlank()) ? "0.1.2" : version;
     }
 
     // ------------------------------------------------------------------
