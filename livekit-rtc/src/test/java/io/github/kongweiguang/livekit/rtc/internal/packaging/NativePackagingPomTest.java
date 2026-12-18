@@ -159,7 +159,7 @@ class NativePackagingPomTest {
     }
 
     @Test
-    void examplesPomSkipsDeployAndCentralPublishing() throws Exception {
+    void examplesPomSkipsDeployAndRootPomExcludesExamplesFromCentralPublishing() throws Exception {
         Path examplesPom = reactorRoot().resolve("livekit-rtc-examples/pom.xml");
         Document document = parse(examplesPom);
         Element plugins = directChild(directChild(document.getDocumentElement(), "build"), "plugins");
@@ -168,10 +168,33 @@ class NativePackagingPomTest {
         assertThat(deploy).as("maven-deploy-plugin in examples pom").isNotNull();
         assertThat(text(directChild(directChild(deploy, "configuration"), "skip"))).isEqualTo("true");
 
+        // skipPublishing=true on the last reactor module would suppress the ENTIRE reactor
+        // upload, not just this module. Exclusion must use excludeArtifacts in the root POM.
         Element central = pluginByArtifact(plugins, "central-publishing-maven-plugin");
-        assertThat(central).as("central-publishing-maven-plugin in examples pom").isNotNull();
-        assertThat(text(directChild(directChild(central, "configuration"), "skipPublishing")))
-                .isEqualTo("true");
+        assertThat(central)
+                .as("central-publishing-maven-plugin must not be configured in examples pom; "
+                        + "skipPublishing=true would suppress the entire reactor upload")
+                .isNull();
+
+        // Verify the root POM ossrh profile excludes livekit-rtc-examples via excludeArtifacts.
+        Path rootPom = reactorRoot().resolve("pom.xml");
+        Document rootDocument = parse(rootPom);
+        Element profiles = directChild(rootDocument.getDocumentElement(), "profiles");
+        assertThat(profiles).as("profiles in root pom").isNotNull();
+        Element ossrhProfile = null;
+        for (Element profile : directChildren(profiles, "profile")) {
+            if ("ossrh".equals(text(directChild(profile, "id")))) {
+                ossrhProfile = profile;
+            }
+        }
+        assertThat(ossrhProfile).as("ossrh profile in root pom").isNotNull();
+        Element rootPlugins = directChild(directChild(ossrhProfile, "build"), "plugins");
+        Element rootCentral = pluginByArtifact(rootPlugins, "central-publishing-maven-plugin");
+        assertThat(rootCentral).as("central-publishing-maven-plugin in root ossrh profile").isNotNull();
+        Element rootCentralConfig = directChild(rootCentral, "configuration");
+        assertThat(allText(rootCentralConfig, "excludeArtifact"))
+                .as("excludeArtifacts in root ossrh profile must include livekit-rtc-examples")
+                .contains("livekit-rtc-examples");
     }
 
     private static Document parse(Path pom) throws Exception {

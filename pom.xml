@@ -207,6 +207,9 @@
               <publishingServerId>ossrh</publishingServerId>
               <autoPublish>true</autoPublish>
               <waitUntil>published</waitUntil>
+              <excludeArtifacts>
+                <excludeArtifact>livekit-rtc-examples</excludeArtifact>
+              </excludeArtifacts>
             </configuration>
           </plugin>
           <!-- Signs every attached artifact (main, sources, javadoc, classifiers) during verify. -->
