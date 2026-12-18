@@ -19,7 +19,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$LiveKitUrl = 'ws://127.0.0.1:7880'
+# Windows clients use localhost because WSL2's relay may bind ::1/localhost while refusing IPv4 127.0.0.1.
+$LiveKitUrl = 'ws://localhost:7880'
 $HealthUrl = 'http://127.0.0.1:7880'
 $DevApiKey = 'devkey'
 $DevApiSecret = 'secret'
