@@ -604,6 +604,54 @@ class VideoStreamTest {
     }
 
     @Test
+    void isEndedSignalsEosImmediatelyWhilePollFrameDrainsQueuedTailFrames() throws Exception {
+        long trackHandle = 6106L;
+        long streamHandle = 7103L;
+        fake.trackHandle(trackHandle);
+        fake.trackHandle(streamHandle);
+        LocalVideoTrack track = standaloneTrack(trackHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
+
+        long[] frameHandles = {8161L, 8162L, 8163L};
+        long[] addresses = {0x260000L, 0x260100L, 0x260200L};
+        for (int i = 0; i < 3; i++) {
+            fake.trackHandle(frameHandles[i]);
+            fake.preloadMemory(addresses[i], new byte[] {(byte) (i + 1), 0, 0, (byte) 255});
+        }
+        fake.requestHandler = request -> request.getMessageCase()
+                == FfiRequest.MessageCase.NEW_VIDEO_STREAM
+                        ? newStreamResponse(streamHandle)
+                        : FfiResponse.getDefaultInstance();
+
+        VideoStream stream = VideoStream.fromTrack(track);
+        cleanup.add(stream);
+
+        for (int i = 0; i < 3; i++) {
+            fake.emit(frameEvent(streamHandle, frameHandles[i], addresses[i], 1, 1,
+                    100L + i, VideoRotation.ROTATION_0));
+        }
+        fake.emit(eosEvent(streamHandle));
+        awaitCondition("eos processed", stream::isEnded);
+
+        // Invariant: isEnded() is true immediately on EOS signaling, even
+        // though three frames are still buffered in the pull queue.
+        assertThat(stream.isEnded()).isTrue();
+
+        // pollFrame must drain every buffered frame before returning empty.
+        List<Byte> drained = new ArrayList<>();
+        while (true) {
+            Optional<VideoFrameEvent> event = stream.pollFrame(Duration.ofSeconds(1));
+            if (event.isPresent()) {
+                drained.add(event.get().frame().data()[0]);
+                continue;
+            }
+            assertThat(stream.isEnded()).isTrue();
+            break;
+        }
+        assertThat(drained).containsExactly((byte) 1, (byte) 2, (byte) 3);
+    }
+
+    @Test
     void optionsValidateAndDefaults() {
         VideoStream.Options defaults = VideoStream.Options.defaults();
         assertThat(defaults.format()).isNull();

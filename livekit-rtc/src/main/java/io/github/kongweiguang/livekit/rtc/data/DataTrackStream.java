@@ -199,7 +199,26 @@ public final class DataTrackStream implements AutoCloseable, Iterable<DataTrackF
         }
     }
 
-    /** True once EOS, terminal failure or local close occurred. */
+    /**
+     * True once EOS, terminal failure or local close has been signaled.
+     *
+     * <p><b>Invariant:</b> this method reports terminal <i>signaling</i>, not
+     * drain completion. Buffered frames offered before EOS/failure remain
+     * queued and must still be consumed via {@link #pollFrame(Duration)} /
+     * {@link #nextFrame()} — those methods always drain buffered frames before
+     * returning empty (clean EOS) or throwing {@link SubscribeDataTrackException}
+     * (terminal failure). A correct drain loop therefore polls until empty and
+     * only then checks {@code isEnded()}, e.g.:
+     *
+     * <pre>{@code
+     * while (true) {
+     *     Optional<DataTrackFrame> frame = stream.pollFrame(timeout);
+     *     if (frame.isPresent()) { process(frame.get()); continue; }
+     *     if (stream.isEnded()) break; // queue empty + terminal = fully drained
+     *     // otherwise: timeout, keep polling
+     * }
+     * }</pre>
+     */
     public boolean isEnded() {
         return closed.get() || queue.isTerminal();
     }

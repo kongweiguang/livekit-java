@@ -49,6 +49,7 @@ import io.github.kongweiguang.livekit.rtc.internal.runtime.RuntimeState;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -503,6 +504,77 @@ class DataTrackTest {
         assertThat(fake.liveHandles).doesNotContain(streamHandle);
         assertThat(fake.dropsFor(streamHandle)).isEqualTo(1);
         assertThat(fake.unexpectedDrops).isEmpty();
+    }
+
+    @Test
+    void isEndedSignalsTerminalImmediatelyWhilePollFrameDrainsBeforeThrowing() throws Exception {
+        room = Phase5TestSupport.connectRoom(fake, runtime, ROOM_HANDLE, LOCAL_HANDLE);
+        long trackHandle = 5426L;
+        fake.trackHandle(trackHandle);
+        RemoteDataTrack track = new RemoteDataTrack(
+                room, trackHandle, new DataTrackInfo("sid-drain", "drain", false), "remote");
+
+        // Clean EOS with queued frames: isEnded() true immediately, pollFrame
+        // drains all buffered frames before returning empty.
+        long handle1 = nextStreamHandle;
+        DataTrackStream stream1 = track.subscribe(
+                DataTrackStream.Options.builder().capacity(4).build());
+        fake.emit(frameEvent(handle1, new byte[] {1}, null));
+        fake.emit(frameEvent(handle1, new byte[] {2}, null));
+        fake.emit(frameEvent(handle1, new byte[] {3}, null));
+        fake.emit(FfiEvent.newBuilder()
+                .setDataTrackStreamEvent(DataTrackStreamEvent.newBuilder()
+                        .setStreamHandle(handle1)
+                        .setEos(DataTrackStreamEOS.getDefaultInstance())
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("stream1 eos signaled", stream1::isEnded);
+        assertThat(stream1.isEnded()).isTrue();
+
+        List<Byte> drained = new CopyOnWriteArrayList<>();
+        while (true) {
+            Optional<DataTrackFrame> frame = stream1.pollFrame(Duration.ofSeconds(1));
+            if (frame.isPresent()) {
+                drained.add(frame.get().payload()[0]);
+                continue;
+            }
+            assertThat(stream1.isEnded()).isTrue();
+            break;
+        }
+        assertThat(drained).containsExactly((byte) 1, (byte) 2, (byte) 3);
+        stream1.close();
+
+        // Error EOS with queued frames: isEnded() true immediately, pollFrame
+        // drains buffered frames first, then throws SubscribeDataTrackException.
+        long handle2 = nextStreamHandle;
+        DataTrackStream stream2 = track.subscribe(
+                DataTrackStream.Options.builder().capacity(4).build());
+        fake.emit(frameEvent(handle2, new byte[] {10}, null));
+        fake.emit(frameEvent(handle2, new byte[] {20}, null));
+        fake.emit(FfiEvent.newBuilder()
+                .setDataTrackStreamEvent(DataTrackStreamEvent.newBuilder()
+                        .setStreamHandle(handle2)
+                        .setEos(DataTrackStreamEOS.newBuilder()
+                                .setError(SubscribeDataTrackError.newBuilder()
+                                        .setCode(SubscribeDataTrackErrorCode
+                                                .SUBSCRIBE_DATA_TRACK_ERROR_CODE_INTERNAL)
+                                        .setMessage("terminal-after-drain")
+                                        .buildPartial())
+                                .buildPartial())
+                        .buildPartial())
+                .buildPartial());
+        Phase5TestSupport.awaitCondition("stream2 terminal signaled", stream2::isEnded);
+        assertThat(stream2.isEnded()).isTrue();
+
+        // Buffered frames are drained before the terminal failure surfaces.
+        assertThat(stream2.pollFrame(Duration.ofSeconds(1)).orElseThrow().payload())
+                .containsExactly(10);
+        assertThat(stream2.pollFrame(Duration.ofSeconds(1)).orElseThrow().payload())
+                .containsExactly(20);
+        assertThatThrownBy(() -> stream2.pollFrame(Duration.ofSeconds(1)))
+                .isInstanceOf(SubscribeDataTrackException.class)
+                .hasMessageContaining("terminal-after-drain");
+        stream2.close();
     }
 
     @Test

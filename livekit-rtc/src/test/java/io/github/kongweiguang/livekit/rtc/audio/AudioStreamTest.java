@@ -599,6 +599,55 @@ class AudioStreamTest {
     }
 
     @Test
+    void isEndedSignalsEosImmediatelyWhilePollFrameDrainsQueuedTailFrames() throws Exception {
+        long trackHandle = 6006L;
+        long streamHandle = 7003L;
+        fake.trackHandle(trackHandle);
+        fake.trackHandle(streamHandle);
+        LocalAudioTrack track = standaloneTrack(trackHandle);
+        cleanup.add(() -> DomainInternals.closeTrackHandle(track));
+
+        long[] frameHandles = {8061L, 8062L, 8063L};
+        long[] addresses = {0x250000L, 0x250100L, 0x250200L};
+        for (int i = 0; i < 3; i++) {
+            fake.trackHandle(frameHandles[i]);
+            fake.preloadMemory(addresses[i],
+                    AudioFrame.fromPcm16(new short[] {(short) (i + 1)}, 48_000, 1).pcmBytes());
+        }
+        fake.requestHandler = request -> request.getMessageCase()
+                == FfiRequest.MessageCase.NEW_AUDIO_STREAM
+                        ? newStreamResponse(streamHandle)
+                        : FfiResponse.getDefaultInstance();
+
+        AudioStream stream = AudioStream.fromTrack(track);
+        cleanup.add(stream);
+
+        for (int i = 0; i < 3; i++) {
+            fake.emit(frameEvent(streamHandle, frameHandles[i], addresses[i], 48_000, 1, 1));
+        }
+        fake.emit(eosEvent(streamHandle));
+        awaitCondition("eos processed", stream::isEnded);
+
+        // Invariant: isEnded() is true immediately on EOS signaling, even
+        // though three frames are still buffered in the pull queue.
+        assertThat(stream.isEnded()).isTrue();
+
+        // pollFrame must drain every buffered frame before returning empty.
+        List<Short> drained = new ArrayList<>();
+        while (true) {
+            Optional<AudioFrameEvent> event = stream.pollFrame(Duration.ofSeconds(1));
+            if (event.isPresent()) {
+                drained.add(event.get().frame().pcm16()[0]);
+                continue;
+            }
+            // Empty poll + isEnded()=true means the queue is fully drained.
+            assertThat(stream.isEnded()).isTrue();
+            break;
+        }
+        assertThat(drained).containsExactly((short) 1, (short) 2, (short) 3);
+    }
+
+    @Test
     void optionsValidateAndDefaultsMatchPython() {
         AudioStream.Options defaults = AudioStream.Options.defaults();
         assertThat(defaults.sampleRate()).isEqualTo(48_000);

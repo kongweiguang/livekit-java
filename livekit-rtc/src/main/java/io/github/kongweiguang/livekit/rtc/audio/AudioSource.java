@@ -18,7 +18,6 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.NewAudioSourceRequest;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import java.util.Objects;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -76,6 +75,12 @@ public final class AudioSource implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
 
     private long captureGeneration;
+    /**
+     * Invalidation epoch for async-failure rollback. Incremented only when the
+     * entire playout estimate is reset (clearQueue, close, or timer expiry), so
+     * a late async failure from a prior epoch cannot corrupt newer accounting.
+     */
+    private long epoch;
     private boolean hasCapture;
     private double queueSizeSeconds;
     private long lastCaptureNanos;
@@ -155,9 +160,12 @@ public final class AudioSource implements AutoCloseable {
     /**
      * Sends one audio frame to the native source.
      *
-     * <p>Returns a completed future for a zero-length frame or a closed source.
-     * The future fails with {@link LiveKitException} if the native callback
-     * reports an error.
+     * <p>Playout accounting is updated optimistically at submission time so
+     * {@link #waitForPlayout()} reflects in-flight audio immediately. If the
+     * submission throws synchronously the snapshot is restored; if the async
+     * native callback later reports failure, {@link #rollbackFailedCapture}
+     * subtracts this frame's contribution (guarded by the submission epoch so
+     * a concurrent clearQueue/close/timer-expiry already reset the estimate).
      */
     public CompletableFuture<Void> captureFrame(AudioFrame frame) {
         Objects.requireNonNull(frame, "frame");
@@ -176,11 +184,15 @@ public final class AudioSource implements AutoCloseable {
 
         CompletableFuture<Void> result;
         boolean handedOff = false;
+        CompletableFuture<Void> orphanedWaiter = null;
+        long submissionEpoch = 0L;
+        double frameDuration = frame.durationSeconds();
         synchronized (lock) {
             if (closed.get()) {
                 result = CompletableFuture.completedFuture(null);
             } else {
-                PlayoutSnapshot snapshot = updatePlayoutLocked(frame.durationSeconds());
+                submissionEpoch = epoch;
+                PlayoutSnapshot snapshot = updatePlayoutLocked(frameDuration);
                 try {
                     result = handle.withBorrow(handleId -> runtime.sendAsyncRequest(
                             asyncId -> FfiRequest.newBuilder()
@@ -219,9 +231,15 @@ public final class AudioSource implements AutoCloseable {
                     result = CompletableFuture.failedFuture(t instanceof LiveKitException
                             ? t
                             : new LiveKitException("Failed to submit capture audio frame", t));
-                    restorePlayoutLocked(snapshot);
+                    orphanedWaiter = restorePlayoutLocked(snapshot);
                 }
             }
+        }
+
+        // Complete any waiter orphaned by synchronous rollback outside the lock
+        // so dependent callbacks never block on the source monitor.
+        if (orphanedWaiter != null) {
+            completeQuietly(orphanedWaiter);
         }
 
         if (!handedOff) {
@@ -235,7 +253,15 @@ public final class AudioSource implements AutoCloseable {
         // future whose completion may release the native audio buffer: a
         // caller invoking cancel/orTimeout/completeExceptionally on the
         // returned copy must never free memory Rust may still be reading.
-        result.whenComplete((ignored, error) -> guard.close());
+        // Async failure also rolls back this frame's playout contribution so
+        // phantom queued time never lingers after a rejected capture.
+        long epochAtSubmission = submissionEpoch;
+        result.whenComplete((ignored, error) -> {
+            guard.close();
+            if (error != null) {
+                rollbackFailedCapture(epochAtSubmission, frameDuration);
+            }
+        });
         return shielded(result);
     }
 
@@ -262,6 +288,7 @@ public final class AudioSource implements AutoCloseable {
                 }
             }
             captureGeneration++;
+            epoch++;
             cancelTimerLocked();
             detachedWaiter = joinFuture;
             joinFuture = null;
@@ -300,6 +327,7 @@ public final class AudioSource implements AutoCloseable {
         CompletableFuture<Void> detachedWaiter;
         synchronized (lock) {
             captureGeneration++;
+            epoch++;
             cancelTimerLocked();
             detachedWaiter = joinFuture;
             joinFuture = null;
@@ -315,9 +343,15 @@ public final class AudioSource implements AutoCloseable {
     // Internal helpers
     // ------------------------------------------------------------------
 
+    /**
+     * Optimistically extends the playout estimate and returns a snapshot of
+     * the prior state (including the join future and epoch) so a synchronous
+     * submission failure can restore everything atomically.
+     */
     private PlayoutSnapshot updatePlayoutLocked(double frameDurationSeconds) {
         PlayoutSnapshot snapshot = new PlayoutSnapshot(
-                captureGeneration, hasCapture, queueSizeSeconds, lastCaptureNanos);
+                captureGeneration, epoch, hasCapture, queueSizeSeconds, lastCaptureNanos,
+                joinFuture);
         captureGeneration++;
         long now = System.nanoTime();
         double elapsed = hasCapture
@@ -326,7 +360,76 @@ public final class AudioSource implements AutoCloseable {
         queueSizeSeconds = Math.max(queueSizeSeconds - elapsed, 0.0) + frameDurationSeconds;
         lastCaptureNanos = now;
         hasCapture = true;
+        scheduleTimerLocked();
+        return snapshot;
+    }
 
+    /**
+     * Restores the pre-submission playout state after a synchronous FFI
+     * failure. Returns any join future orphaned by the optimistic update so
+     * the caller can complete it outside the lock; this prevents a failed
+     * first capture from leaving waitForPlayout() waiters stuck forever.
+     */
+    private CompletableFuture<Void> restorePlayoutLocked(PlayoutSnapshot snapshot) {
+        cancelTimerLocked();
+        captureGeneration = snapshot.captureGeneration();
+        epoch = snapshot.epoch();
+        hasCapture = snapshot.hasCapture();
+        queueSizeSeconds = snapshot.queueSizeSeconds();
+        lastCaptureNanos = snapshot.lastCaptureNanos();
+
+        CompletableFuture<Void> orphaned = null;
+        if (snapshot.joinFuture() != joinFuture) {
+            orphaned = joinFuture;
+            joinFuture = snapshot.joinFuture();
+        }
+        if (hasCapture && queueSizeSeconds > 0.0) {
+            scheduleTimerLocked();
+        }
+        return orphaned;
+    }
+
+    /**
+     * Rolls back the playout contribution of a frame whose async capture
+     * failed. Epoch-aware: if clearQueue(), close(), or timer expiry reset the
+     * estimate after submission, the rollback is skipped because the accounting
+     * was already invalidated. Elapsed time is settled before subtraction so
+     * concurrent in-flight captures compose correctly.
+     */
+    private void rollbackFailedCapture(long submissionEpoch, double frameDuration) {
+        CompletableFuture<Void> waiterToComplete = null;
+        synchronized (lock) {
+            if (closed.get() || submissionEpoch != epoch) {
+                return;
+            }
+            long now = System.nanoTime();
+            if (hasCapture) {
+                double elapsed = Math.max((now - lastCaptureNanos) / 1_000_000_000.0, 0.0);
+                queueSizeSeconds = Math.max(queueSizeSeconds - elapsed, 0.0);
+            }
+            queueSizeSeconds = Math.max(queueSizeSeconds - frameDuration, 0.0);
+            lastCaptureNanos = now;
+
+            captureGeneration++;
+            cancelTimerLocked();
+            if (queueSizeSeconds <= 0.0) {
+                hasCapture = false;
+                queueSizeSeconds = 0.0;
+                lastCaptureNanos = 0L;
+                waiterToComplete = joinFuture;
+                joinFuture = null;
+            } else {
+                scheduleTimerLocked();
+            }
+        }
+        completeQuietly(waiterToComplete);
+    }
+
+    /**
+     * (Re)schedules the playout-drain timer for the current queue estimate,
+     * creating a fresh join future when the previous one is absent or done.
+     */
+    private void scheduleTimerLocked() {
         cancelTimerLocked();
         if (joinFuture == null || joinFuture.isDone()) {
             joinFuture = new CompletableFuture<>();
@@ -336,25 +439,6 @@ public final class AudioSource implements AutoCloseable {
         long generation = captureGeneration;
         joinTimer = PLAYOUT_SCHEDULER.schedule(
                 () -> releaseWaiter(generation), delayNanos, TimeUnit.NANOSECONDS);
-        return snapshot;
-    }
-
-    private void restorePlayoutLocked(PlayoutSnapshot snapshot) {
-        cancelTimerLocked();
-        captureGeneration = snapshot.captureGeneration();
-        hasCapture = snapshot.hasCapture();
-        queueSizeSeconds = snapshot.queueSizeSeconds();
-        lastCaptureNanos = snapshot.lastCaptureNanos();
-        if (hasCapture && queueSizeSeconds > 0.0) {
-            if (joinFuture == null || joinFuture.isDone()) {
-                joinFuture = new CompletableFuture<>();
-            }
-            long delayNanos = Math.max(
-                    1L, (long) Math.ceil(queueSizeSeconds * 1_000_000_000.0));
-            long generation = captureGeneration;
-            joinTimer = PLAYOUT_SCHEDULER.schedule(
-                    () -> releaseWaiter(generation), delayNanos, TimeUnit.NANOSECONDS);
-        }
     }
 
     private void releaseWaiter(long generation) {
@@ -367,6 +451,10 @@ public final class AudioSource implements AutoCloseable {
                 joinTimer.cancel(false);
                 joinTimer = null;
             }
+            // Timer expiry fully drains the estimate; bump the epoch so late
+            // async failures from already-accounted frames cannot subtract
+            // from a newer capture generation.
+            epoch++;
             waiter = joinFuture;
             joinFuture = null;
             hasCapture = false;
@@ -387,16 +475,6 @@ public final class AudioSource implements AutoCloseable {
         if (future != null) {
             future.complete(null);
         }
-    }
-
-    private static boolean isCancellation(Throwable error) {
-        Throwable current = error;
-        while ((current instanceof CompletionException
-                || current instanceof ExecutionException)
-                && current.getCause() != null) {
-            current = current.getCause();
-        }
-        return current instanceof CancellationException;
     }
 
     private static <T> CompletableFuture<T> shielded(CompletableFuture<T> source) {
@@ -429,9 +507,11 @@ public final class AudioSource implements AutoCloseable {
 
     private record PlayoutSnapshot(
             long captureGeneration,
+            long epoch,
             boolean hasCapture,
             double queueSizeSeconds,
-            long lastCaptureNanos) {
+            long lastCaptureNanos,
+            CompletableFuture<Void> joinFuture) {
     }
 
     private static final class BufferGuard {
