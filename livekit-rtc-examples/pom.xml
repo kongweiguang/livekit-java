@@ -16,8 +16,36 @@
   <name>livekit-rtc-examples</name>
   <description>Runnable examples for the livekit-rtc Java SDK.</description>
 
+  <properties>
+    <!-- Override with -Dlivekit.natives.classifier=... for another platform.
+         This is only an exec:java classpath entry, not a Maven dependency, so
+         clean verify never requires a staged/downloaded native classifier JAR. -->
+    <livekit.natives.classifier>${os.detected.classifier}</livekit.natives.classifier>
+    <livekit.natives.jar>${settings.localRepository}/io/github/kongweiguang/livekit-rtc-natives/${project.version}/livekit-rtc-natives-${project.version}-${livekit.natives.classifier}.jar</livekit.natives.jar>
+  </properties>
+
   <build>
     <plugins>
+      <plugin>
+        <groupId>kr.motd.maven</groupId>
+        <artifactId>os-maven-plugin</artifactId>
+        <version>1.7.1</version>
+        <extensions>true</extensions>
+      </plugin>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.5.0</version>
+        <configuration>
+          <mainClass>io.github.kongweiguang.livekit.rtc.examples.VoiceBotDemo</mainClass>
+          <classpathScope>runtime</classpathScope>
+          <additionalClasspathElements>
+            <additionalClasspathElement>${livekit.natives.jar}</additionalClasspathElement>
+          </additionalClasspathElements>
+          <!-- VoiceBotDemo owns native shutdown; Maven must not interrupt its threads. -->
+          <cleanupDaemonThreads>false</cleanupDaemonThreads>
+        </configuration>
+      </plugin>
       <!-- Examples are local samples only and must never be published to Maven Central.
            central-publishing-maven-plugin exclusion is configured via <excludeArtifacts>
            in the root POM (ossrh profile), not via skipPublishing here. -->

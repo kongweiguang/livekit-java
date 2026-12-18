@@ -6,7 +6,6 @@ package io.github.kongweiguang.livekit.rtc.examples;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.Objects;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -24,6 +23,7 @@ public final class DevAccessToken {
             Base64.getUrlEncoder().withoutPadding();
     private static final String HEADER =
             encode("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+    private static final long DEFAULT_TTL_SECONDS = 3600;
 
     private DevAccessToken() {
     }
@@ -44,6 +44,28 @@ public final class DevAccessToken {
         return generate(apiKey, apiSecret, roomName, identity, name, true, true, true);
     }
 
+    /** Generates a default-grants token with an explicit positive TTL. */
+    public static String generate(
+            String apiKey,
+            String apiSecret,
+            String roomName,
+            String identity,
+            long ttlSeconds) {
+        return generate(apiKey, apiSecret, roomName, identity, identity, ttlSeconds);
+    }
+
+    /** Generates a named token with default grants and an explicit positive TTL. */
+    public static String generate(
+            String apiKey,
+            String apiSecret,
+            String roomName,
+            String identity,
+            String name,
+            long ttlSeconds) {
+        return generate(apiKey, apiSecret, roomName, identity, name,
+                true, true, true, ttlSeconds);
+    }
+
     /** Generates a dev token with explicit publish/subscribe/data grants. */
     public static String generate(
             String apiKey,
@@ -54,11 +76,38 @@ public final class DevAccessToken {
             boolean canPublish,
             boolean canSubscribe,
             boolean canPublishData) {
-        Objects.requireNonNull(apiKey, "apiKey");
-        Objects.requireNonNull(apiSecret, "apiSecret");
-        Objects.requireNonNull(roomName, "roomName");
-        Objects.requireNonNull(identity, "identity");
+        return generate(apiKey, apiSecret, roomName, identity, name,
+                canPublish, canSubscribe, canPublishData, DEFAULT_TTL_SECONDS);
+    }
+
+    /**
+     * Validates all security- and routing-sensitive inputs before signing so
+     * blank configuration fails locally with an actionable message.
+     */
+    public static String generate(
+            String apiKey,
+            String apiSecret,
+            String roomName,
+            String identity,
+            String name,
+            boolean canPublish,
+            boolean canSubscribe,
+            boolean canPublishData,
+            long ttlSeconds) {
+        apiKey = requireNonBlank(apiKey, "apiKey");
+        apiSecret = requireNonBlank(apiSecret, "apiSecret");
+        roomName = requireNonBlank(roomName, "room");
+        identity = requireNonBlank(identity, "identity");
+        if (ttlSeconds <= 0) {
+            throw new IllegalArgumentException("ttlSeconds must be positive");
+        }
         long now = Instant.now().getEpochSecond();
+        final long expiresAt;
+        try {
+            expiresAt = Math.addExact(now, ttlSeconds);
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException("ttlSeconds is too large", e);
+        }
         StringBuilder payload = new StringBuilder(256);
         payload.append('{')
                 .append("\"iss\":\"").append(escape(apiKey)).append("\",")
@@ -67,7 +116,7 @@ public final class DevAccessToken {
             payload.append("\"name\":\"").append(escape(name)).append("\",");
         }
         payload.append("\"nbf\":").append(now - 5).append(',')
-                .append("\"exp\":").append(now + 3600).append(',')
+                .append("\"exp\":").append(expiresAt).append(',')
                 .append("\"video\":{")
                 .append("\"room\":\"").append(escape(roomName)).append("\",")
                 .append("\"roomJoin\":true,")
@@ -79,6 +128,14 @@ public final class DevAccessToken {
         String signingInput = HEADER + "." + encode(payload.toString());
         byte[] signature = sign(signingInput, apiSecret);
         return signingInput + "." + BASE64_URL.encodeToString(signature);
+    }
+
+    /** Rejects null, empty, and whitespace-only values without trimming valid credentials. */
+    private static String requireNonBlank(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(name + " must not be blank");
+        }
+        return value;
     }
 
     private static byte[] sign(String signingInput, String apiSecret) {

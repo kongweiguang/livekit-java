@@ -3,8 +3,10 @@
  */
 package io.github.kongweiguang.livekit.rtc.examples;
 
+import io.github.kongweiguang.livekit.rtc.DisconnectReason;
 import io.github.kongweiguang.livekit.rtc.LiveKitRtc;
 import io.github.kongweiguang.livekit.rtc.Room;
+import io.github.kongweiguang.livekit.rtc.RoomListener;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrameEvent;
 import io.github.kongweiguang.livekit.rtc.audio.AudioSource;
@@ -15,6 +17,7 @@ import io.github.kongweiguang.livekit.rtc.track.RemoteAudioTrack;
 import io.github.kongweiguang.livekit.rtc.track.RemoteTrack;
 import io.github.kongweiguang.livekit.rtc.track.RemoteTrackPublication;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -60,6 +63,9 @@ public final class AudioEchoDemo {
     private static final double TONE_HZ = 440.0;
     private static final double AMPLITUDE = 0.3;
     private static final int FRAME_SAMPLES = SAMPLE_RATE / 50; // 20 ms
+    private static final long FRAME_NANOS = 20_000_000L;
+    /** At the requested 20 ms frame size this bounds recording to 60 seconds. */
+    static final int MAX_RECORDED_FRAMES = 3_000;
 
     private AudioEchoDemo() {
     }
@@ -90,52 +96,52 @@ public final class AudioEchoDemo {
         String token = DevAccessToken.generate(
                 options.apiKey(), options.apiSecret(), options.room(), options.identity());
         Room room = new Room();
-        AudioSource source = new AudioSource(SAMPLE_RATE, NUM_CHANNELS);
+        AudioSource source;
+        try {
+            source = new AudioSource(SAMPLE_RATE, NUM_CHANNELS);
+        } catch (RuntimeException | Error e) {
+            room.close();
+            LiveKitRtc.shutdown();
+            throw e;
+        }
+
         List<AudioFrame> receivedFrames = Collections.synchronizedList(new ArrayList<>());
         AtomicBoolean running = new AtomicBoolean(true);
-        AtomicBoolean capturingRemote = new AtomicBoolean();
-        AtomicReference<AudioStream> remoteStream = new AtomicReference<>();
-        AtomicReference<Thread> collectorThread = new AtomicReference<>();
+        AtomicBoolean recordingCapLogged = new AtomicBoolean();
+        AtomicReference<RemoteCapture> activeCapture = new AtomicReference<>();
+        Object captureLock = new Object();
+        AtomicReference<Thread> publisherThread = new AtomicReference<>();
         AtomicReference<Throwable> workerFailure = new AtomicReference<>();
 
-        room.addListener(new io.github.kongweiguang.livekit.rtc.RoomListener() {
+        room.addListener(new RoomListener() {
             @Override
             public void onTrackSubscribed(
                     Room r,
                     RemoteTrack track,
                     RemoteTrackPublication publication,
                     RemoteParticipant participant) {
-                if (!(track instanceof RemoteAudioTrack audioTrack)) {
-                    return;
+                if (track instanceof RemoteAudioTrack audioTrack && running.get()) {
+                    startCapture(audioTrack, publication, participant, activeCapture, captureLock,
+                            receivedFrames, running, recordingCapLogged, workerFailure);
                 }
-                if (!capturingRemote.compareAndSet(false, true)) {
-                    return;
+            }
+
+            @Override
+            public void onTrackUnsubscribed(
+                    Room r,
+                    RemoteTrack track,
+                    RemoteTrackPublication publication,
+                    RemoteParticipant participant) {
+                stopCapture(track, activeCapture, captureLock);
+            }
+
+            @Override
+            public void onDisconnected(Room r, DisconnectReason reason) {
+                synchronized (captureLock) {
+                    if (running.compareAndSet(true, false)) {
+                        LOGGER.info("Disconnected from room: {}", reason);
+                    }
                 }
-                AudioStream stream;
-                try {
-                    stream = AudioStream.fromTrack(
-                            audioTrack,
-                            AudioStream.Options.builder()
-                                    .sampleRate(SAMPLE_RATE)
-                                    .numChannels(NUM_CHANNELS)
-                                    .build());
-                } catch (Throwable t) {
-                    // Reset the guard so a later subscription can retry, and
-                    // surface the subscriber failure to main().
-                    capturingRemote.set(false);
-                    workerFailure.compareAndSet(null, t);
-                    LOGGER.warn("Failed to open remote audio stream", t);
-                    return;
-                }
-                remoteStream.set(stream);
-                Thread thread = new Thread(
-                        () -> collectRemote(stream, receivedFrames, running, workerFailure),
-                        "audio-echo-collector");
-                thread.setDaemon(true);
-                collectorThread.set(thread);
-                thread.start();
-                LOGGER.info("Subscribed to remote audio track {} from {}",
-                        publication.sid(), participant.identity());
             }
         });
 
@@ -153,61 +159,178 @@ public final class AudioEchoDemo {
                     () -> publishTone(source, options.durationSeconds(), running, workerFailure),
                     "audio-echo-publisher");
             publisher.setDaemon(true);
+            publisherThread.set(publisher);
             publisher.start();
 
-            long deadline = System.nanoTime()
-                    + TimeUnit.MILLISECONDS.toNanos((long) (options.durationSeconds() * 1000.0));
-            while (System.nanoTime() < deadline) {
+            long durationNanos = TimeUnit.MILLISECONDS.toNanos(
+                    (long) (options.durationSeconds() * 1000.0));
+            long deadline = System.nanoTime() + durationNanos;
+            while (running.get() && System.nanoTime() < deadline) {
+                throwIfWorkerFailed(workerFailure);
                 long remaining = deadline - System.nanoTime();
                 if (remaining > 0) {
                     LockSupport.parkNanos(Math.min(remaining,
                             TimeUnit.MILLISECONDS.toNanos(50)));
                 }
             }
-            running.set(false);
-            AudioStream stream = remoteStream.get();
-            if (stream != null) {
-                stream.close();
+            throwIfWorkerFailed(workerFailure);
+        } finally {
+            // Cancellation closes the stream to wake pollFrame and interrupts
+            // pacing/capture waits; a shared deadline bounds all cleanup joins.
+            RemoteCapture capture;
+            synchronized (captureLock) {
+                running.set(false);
+                capture = activeCapture.getAndSet(null);
             }
-            Thread collector = collectorThread.get();
-            if (collector != null && !collector.join(java.time.Duration.ofSeconds(3))) {
-                throw new IllegalStateException("Remote audio collector did not stop in time");
+            if (capture != null) {
+                capture.cancel();
             }
-            if (!publisher.join(java.time.Duration.ofSeconds(3))) {
-                throw new IllegalStateException("Audio publisher did not stop in time");
+            Thread publisher = publisherThread.get();
+            if (publisher != null) {
+                publisher.interrupt();
             }
-            Throwable failure = workerFailure.get();
-            if (failure != null) {
-                throw new IllegalStateException("Audio echo worker failed", failure);
-            }
-
-            if (receivedFrames.isEmpty()) {
-                LOGGER.warn("No remote audio frames were received; no WAV written");
-            } else {
-                AudioFrame combined;
-                synchronized (receivedFrames) {
-                    combined = AudioFrame.combine(receivedFrames);
+            long cleanupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            try {
+                if (capture != null) {
+                    joinUntil(capture.thread, cleanupDeadline);
                 }
-                Path output = Path.of(options.output());
-                combined.writeWav(output);
-                LOGGER.info("Wrote {} received frame(s) ({} s) to {}",
-                        receivedFrames.size(),
-                        String.format("%.3f", combined.durationSeconds()),
-                        output.toAbsolutePath());
+                joinUntil(publisher, cleanupDeadline);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            room.close();
+            source.close();
+            LiveKitRtc.shutdown();
+        }
+
+        throwIfWorkerFailed(workerFailure);
+        if (receivedFrames.isEmpty()) {
+            LOGGER.warn("No remote audio frames were received; no WAV written");
+            return;
+        }
+
+        AudioFrame combined;
+        synchronized (receivedFrames) {
+            combined = AudioFrame.combine(receivedFrames);
+        }
+        Path output = Path.of(options.output());
+        combined.writeWav(output);
+        LOGGER.info("Wrote {} received frame(s) ({} s) to {}",
+                receivedFrames.size(),
+                String.format("%.3f", combined.durationSeconds()),
+                output.toAbsolutePath());
+    }
+
+    /** Replaces the old owner before starting the new stream; stale workers cannot clear it. */
+    private static void startCapture(
+            RemoteAudioTrack track,
+            RemoteTrackPublication publication,
+            RemoteParticipant participant,
+            AtomicReference<RemoteCapture> activeCapture,
+            Object captureLock,
+            List<AudioFrame> receivedFrames,
+            AtomicBoolean running,
+            AtomicBoolean recordingCapLogged,
+            AtomicReference<Throwable> workerFailure) {
+        AudioStream stream;
+        try {
+            stream = AudioStream.fromTrack(track, AudioStream.Options.builder()
+                    .sampleRate(SAMPLE_RATE)
+                    .numChannels(NUM_CHANNELS)
+                    .frameSizeMs(20)
+                    .capacity(100)
+                    .build());
+        } catch (Throwable t) {
+            if (running.get()) {
+                workerFailure.compareAndSet(null, t);
+                LOGGER.warn("Failed to open remote audio stream", t);
+            }
+            return;
+        }
+
+        RemoteCapture capture = new RemoteCapture(track, stream);
+        synchronized (captureLock) {
+            // Recheck under the same lock used by shutdown so no stream can be
+            // installed after the final owner has already been drained.
+            if (!running.get()) {
+                stream.close();
+                return;
+            }
+            RemoteCapture previous = activeCapture.getAndSet(capture);
+            if (previous != null) {
+                previous.cancel();
+            }
+            Thread thread = new Thread(
+                    () -> collectRemote(capture, activeCapture, receivedFrames,
+                            running, recordingCapLogged, workerFailure),
+                    "audio-echo-collector-" + publication.sid());
+            thread.setDaemon(true);
+            capture.thread = thread;
+            thread.start();
+        }
+        LOGGER.info("Subscribed to remote audio track {} from {}",
+                publication.sid(), participant.identity());
+    }
+
+    /** Uses object identity so an old unsubscribe cannot release a replacement track. */
+    private static void stopCapture(
+            RemoteTrack track,
+            AtomicReference<RemoteCapture> activeCapture,
+            Object captureLock) {
+        synchronized (captureLock) {
+            RemoteCapture current = activeCapture.get();
+            if (current != null && current.track == track
+                    && activeCapture.compareAndSet(current, null)) {
+                current.cancel();
+            }
+        }
+    }
+
+    private static void collectRemote(
+            RemoteCapture capture,
+            AtomicReference<RemoteCapture> activeCapture,
+            List<AudioFrame> receivedFrames,
+            AtomicBoolean running,
+            AtomicBoolean recordingCapLogged,
+            AtomicReference<Throwable> workerFailure) {
+        try {
+            while (running.get() && !capture.cancelled && activeCapture.get() == capture) {
+                // Poll first: EOS/failure can be marked while tail frames remain queued.
+                Optional<AudioFrameEvent> event = capture.stream.pollFrame(Duration.ofMillis(100));
+                if (event.isPresent()) {
+                    if (activeCapture.get() != capture) {
+                        break;
+                    }
+                    recordFrame(event.get().frame(), receivedFrames, recordingCapLogged);
+                } else if (capture.stream.isEnded()) {
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            if (running.get() && !capture.cancelled && activeCapture.get() == capture) {
+                workerFailure.compareAndSet(null, t);
+                LOGGER.warn("Remote audio collection stopped", t);
             }
         } finally {
-            running.set(false);
-            AudioStream stream = remoteStream.get();
-            if (stream != null) {
-                try {
-                    stream.close();
-                } catch (Throwable ignored) {
-                    // Best effort cleanup.
-                }
+            capture.stream.close();
+            activeCapture.compareAndSet(capture, null);
+        }
+    }
+
+    /** Continues draining after the cap, but retains at most 60 seconds of PCM. */
+    static void recordFrame(
+            AudioFrame frame,
+            List<AudioFrame> receivedFrames,
+            AtomicBoolean recordingCapLogged) {
+        synchronized (receivedFrames) {
+            if (receivedFrames.size() < MAX_RECORDED_FRAMES) {
+                receivedFrames.add(frame);
+                return;
             }
-            source.close();
-            room.close();
-            LiveKitRtc.shutdown();
+        }
+        if (recordingCapLogged.compareAndSet(false, true)) {
+            LOGGER.warn("Recording cap reached ({} frames); dropping newer frames",
+                    MAX_RECORDED_FRAMES);
         }
     }
 
@@ -232,39 +355,40 @@ public final class AudioEchoDemo {
                 AudioFrame frame = AudioFrame.fromPcm16(samples, SAMPLE_RATE, NUM_CHANNELS);
                 CompletableFuture<Void> captured = source.captureFrame(frame);
                 captured.get(5, TimeUnit.SECONDS);
-                long nextFrameNanos = startNanos + (frameIndex + 1) * 20_000_000L;
+                long nextFrameNanos = startNanos + (frameIndex + 1) * FRAME_NANOS;
                 long waitNanos = nextFrameNanos - System.nanoTime();
                 if (waitNanos > 0) {
                     LockSupport.parkNanos(waitNanos);
                 }
             }
-            source.waitForPlayout().get(2, TimeUnit.SECONDS);
+            if (running.get()) {
+                source.waitForPlayout().get(2, TimeUnit.SECONDS);
+            }
         } catch (Throwable t) {
-            workerFailure.compareAndSet(null, t);
-            LOGGER.warn("Audio publisher failed", t);
+            if (t instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            if (running.get()) {
+                workerFailure.compareAndSet(null, t);
+                LOGGER.warn("Audio publisher failed", t);
+            }
         }
     }
 
-    private static void collectRemote(
-            AudioStream stream,
-            List<AudioFrame> receivedFrames,
-            AtomicBoolean running,
-            AtomicReference<Throwable> workerFailure) {
-        try {
-            while (running.get() && !stream.isEnded()) {
-                Optional<AudioFrameEvent> event = stream.pollFrame(java.time.Duration.ofMillis(100));
-                event.ifPresent(e -> receivedFrames.add(e.frame()));
-            }
-        } catch (Throwable t) {
-            workerFailure.compareAndSet(null, t);
-            if (running.get()) {
-                LOGGER.warn("Remote audio collection stopped", t);
-            }
-        } finally {
-            try {
-                stream.close();
-            } catch (Throwable ignored) {
-                // Best effort cleanup.
+    /** Failures are checked every 50 ms instead of being discovered at the run deadline. */
+    private static void throwIfWorkerFailed(AtomicReference<Throwable> workerFailure) {
+        Throwable failure = workerFailure.get();
+        if (failure != null) {
+            throw new IllegalStateException("Audio echo worker failed", failure);
+        }
+    }
+
+    private static void joinUntil(Thread thread, long deadlineNanos) throws InterruptedException {
+        long remaining = deadlineNanos - System.nanoTime();
+        if (thread != null && thread != Thread.currentThread() && remaining > 0L) {
+            thread.join(Duration.ofNanos(remaining));
+            if (thread.isAlive()) {
+                LOGGER.warn("Worker {} did not stop before the cleanup deadline", thread.getName());
             }
         }
     }
@@ -287,6 +411,28 @@ public final class AudioEchoDemo {
                   Terminal 1: AudioEchoDemo --room echo-demo --identity alice --duration 10 --output alice.wav
                   Terminal 2: AudioEchoDemo --room echo-demo --identity bob --duration 10 --output bob.wav
                 """);
+    }
+
+    private static final class RemoteCapture {
+        private final RemoteAudioTrack track;
+        private final AudioStream stream;
+        private volatile boolean cancelled;
+        private volatile Thread thread;
+
+        private RemoteCapture(RemoteAudioTrack track, AudioStream stream) {
+            this.track = track;
+            this.stream = stream;
+        }
+
+        /** Close wakes a blocked poll; interruption also releases pacing/join waits. */
+        private void cancel() {
+            cancelled = true;
+            stream.close();
+            Thread current = thread;
+            if (current != null) {
+                current.interrupt();
+            }
+        }
     }
 
     private record DemoOptions(

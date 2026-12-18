@@ -28,6 +28,7 @@ class ReadmeSnippetsCompileTest {
     private static final Pattern JAVA_BLOCK =
             Pattern.compile("```java\\s*\\n(.*?)```", Pattern.DOTALL);
 
+    /** Pins snippet compilation to JDK 21 so newer JDK APIs cannot leak into examples. */
     @Test
     void everyReadmeJavaSnippetCompiles(@TempDir Path tempDir) throws Exception {
         String readme = Files.readString(locateReadme(), StandardCharsets.UTF_8);
@@ -54,6 +55,7 @@ class ReadmeSnippetsCompileTest {
                 Iterable<? extends JavaFileObject> units =
                         fileManager.getJavaFileObjects(sourceFile.toFile());
                 List<String> options = List.of(
+                        "--release", "21",
                         "-classpath", classpath,
                         "-d", tempDir.toString());
                 Boolean ok = compiler.getTask(
