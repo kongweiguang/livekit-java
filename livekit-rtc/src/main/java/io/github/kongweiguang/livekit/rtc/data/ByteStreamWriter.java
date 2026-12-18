@@ -14,6 +14,9 @@ import io.github.kongweiguang.livekit.rtc.internal.proto.FfiRequest;
 import io.github.kongweiguang.livekit.rtc.internal.resource.FfiHandle;
 import io.github.kongweiguang.livekit.rtc.internal.room.RoomInternals;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import org.slf4j.Logger;
@@ -75,14 +78,45 @@ public final class ByteStreamWriter implements AutoCloseable {
         return serial.write(() -> sendWrite(copy));
     }
 
-    /** Closes the stream with no reason. Idempotent: repeat calls share close state. */
+    /** Closes the stream with no reason or trailer attributes. Idempotent: repeat calls share close state. */
     public CompletableFuture<Void> closeAsync() {
-        return closeAsync("");
+        return closeAsync("", Map.of());
     }
 
-    /** Closes the stream with an optional reason sent in the trailer. */
+    /** Closes the stream with an optional reason and no trailer attributes. */
     public CompletableFuture<Void> closeAsync(String reason) {
-        return serial.closeAsync(reason, this::sendClose);
+        return closeAsync(reason, Map.of());
+    }
+
+    /**
+     * Closes the stream with final trailer attributes and no reason.
+     *
+     * <p>Trailer attributes carry metadata finalized at end-of-stream. The map
+     * is defensively copied; {@code null} and empty maps mean no attributes,
+     * while null keys or values are rejected.
+     *
+     * @param attributes final trailer attributes, or {@code null} for none
+     * @return a future sharing the idempotent close result
+     */
+    public CompletableFuture<Void> closeAsync(Map<String, String> attributes) {
+        return closeAsync("", attributes);
+    }
+
+    /**
+     * Closes the stream with an optional reason and final trailer attributes.
+     *
+     * <p>The attributes are captured when this call is made, so later caller
+     * mutations or repeat close calls cannot change the native trailer.
+     *
+     * @param reason optional reason sent in the trailer
+     * @param attributes final trailer attributes, or {@code null} for none
+     * @return a future sharing the idempotent close result
+     */
+    public CompletableFuture<Void> closeAsync(
+            String reason, Map<String, String> attributes) {
+        Map<String, String> trailerAttributes = copyTrailerAttributes(attributes);
+        return serial.closeAsync(reason,
+                effectiveReason -> sendClose(effectiveReason, trailerAttributes));
     }
 
     /**
@@ -133,7 +167,9 @@ public final class ByteStreamWriter implements AutoCloseable {
         }
     }
 
-    private CompletableFuture<Void> sendClose(String reason) {
+    /** Sends the winning close payload captured by the serialization chain. */
+    private CompletableFuture<Void> sendClose(
+            String reason, Map<String, String> attributes) {
         CompletableFuture<Void> future;
         try {
             future = runtime.sendConsumingAsyncRequest(
@@ -146,6 +182,7 @@ public final class ByteStreamWriter implements AutoCloseable {
                         if (reason != null && !reason.isEmpty()) {
                             builder.setReason(reason);
                         }
+                        builder.putAllAttributes(attributes);
                         return FfiRequest.newBuilder()
                                 .setByteStreamClose(builder.buildPartial())
                                 .buildPartial();
@@ -177,6 +214,20 @@ public final class ByteStreamWriter implements AutoCloseable {
             }
         });
         return future;
+    }
+
+    /** Snapshots and validates attributes before the serialization state can change. */
+    private static Map<String, String> copyTrailerAttributes(Map<String, String> attributes) {
+        if (attributes == null || attributes.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> copy = new LinkedHashMap<>();
+        attributes.forEach((key, value) -> {
+            Objects.requireNonNull(key, "attributes must not contain null keys");
+            Objects.requireNonNull(value, "attributes must not contain null values");
+            copy.put(key, value);
+        });
+        return Collections.unmodifiableMap(copy);
     }
 
     private void onRoomClosed() {
