@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`VoiceBotDemo`** — half-duplex, turn-based voice bot example with echo as the default `TurnProcessor`, pluggable STT→LLM→TTS pipeline via `VoiceBotDemo.run(...)`, `bot.events` text stream topic, `bot.status` sync RPC, `--dev`/`--room`/`--identity`/`--verbose` flags, and `LIVEKIT_URL`/`LIVEKIT_TOKEN` environment configuration.
+- **`AudioSource` epoch-aware playout rollback** — playout timing now tracks frame epochs so late or replaced frames roll back cleanly without corrupting the output timeline.
+- **`exec-maven-plugin` runner** — `livekit-rtc-examples` can launch `VoiceBotDemo` directly via `mvn exec:java` with `-Dlivekit.natives.classifier` and `-Dlivekit.natives.jar` overrides.
+- **README upgrades** — honest community-maintained positioning, Gradle Kotlin/Groovy installation snippets, GitHub-native Mermaid architecture diagram, collapsible recipes, hero quickstart, and a dedicated Run the Voice Bot section.
+
+### Fixed
+
+- **Stream `isEnded()` drain documentation** — `AudioStream`/`VideoStream` javadoc and README recipes now document the correct poll-first drain pattern (poll until empty, then check `isEnded()`) instead of the incorrect `while (!stream.isEnded())` loop.
+- **`AudioEchoDemo`** — track replacement ownership, bounded recording, and EOS drain fixes so stale workers cannot close replacement streams and tail frames are fully consumed.
+- **`DevAccessToken` validation** — stricter input validation for room name, identity, and TTL parameters.
+- **README accuracy** — corrected `Room` public connection states (`DISCONNECTED`, `CONNECTED`, `RECONNECTING`, `UNKNOWN`), added process-wide `LiveKitRtc.shutdown()` terminal warning, fixed audio recipe continuous sample counter, and removed banned claims ("production-ready", "official SDK", "pure Java").
+
 ## [0.1.0] - 2026-12-18
 
 Initial public release of the Apache-2.0 licensed LiveKit Java realtime SDK.

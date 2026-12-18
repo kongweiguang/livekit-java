@@ -3,12 +3,11 @@
  */
 package io.github.kongweiguang.livekit.rtc.examples;
 
-import io.github.kongweiguang.livekit.rtc.ConnectionState;
-import io.github.kongweiguang.livekit.rtc.LiveKitRtc;
 import io.github.kongweiguang.livekit.rtc.Room;
 import io.github.kongweiguang.livekit.rtc.RoomListener;
 import io.github.kongweiguang.livekit.rtc.RoomOptions;
 import io.github.kongweiguang.livekit.rtc.audio.AudioFrame;
+import io.github.kongweiguang.livekit.rtc.audio.AudioFrameEvent;
 import io.github.kongweiguang.livekit.rtc.audio.AudioSource;
 import io.github.kongweiguang.livekit.rtc.audio.AudioStream;
 import io.github.kongweiguang.livekit.rtc.data.ByteStreamInfo;
@@ -60,47 +59,30 @@ public final class ReadmeQuickstartExamples {
     private ReadmeQuickstartExamples() {
     }
 
+    /**
+     * Hero quickstart: connect, listen for participants, register an echo RPC
+     * handler, send a chat message, and wait for Enter. Mirrors the README
+     * Quickstart snippet; {@code url} and {@code token} are supplied by the
+     * caller (LiveKit server WebSocket URL and access JWT).
+     */
     public static void quickstart(String url, String token) throws Exception {
         try (Room room = new Room()) {
-            room.addListener(new RoomListener() {
-                @Override
-                public void onConnected(Room r) {
-                    r.sid().thenAccept(sid ->
-                            System.out.println("Connected to " + r.name() + " sid=" + sid));
-                }
-
-                @Override
-                public void onReconnecting(Room r) {
-                    System.out.println("Reconnecting...");
-                }
-
-                @Override
-                public void onReconnected(Room r) {
-                    System.out.println("Reconnected");
-                }
-
-                @Override
-                public void onDisconnected(
-                        Room r, io.github.kongweiguang.livekit.rtc.DisconnectReason reason) {
-                    System.out.println("Disconnected: " + reason);
-                }
-
-                @Override
-                public void onConnectionStateChanged(Room r, ConnectionState state) {
-                    System.out.println("State: " + state);
-                }
-            });
-
+            room.onParticipantConnected(p ->
+                    System.out.println("Joined: " + p.identity()));
             room.connect(url, token).get(15, TimeUnit.SECONDS);
-
-            AutoCloseable subscription = room.onParticipantConnected(participant ->
-                    System.out.println("Joined: " + participant.identity()));
-            subscription.close();
-        } finally {
-            LiveKitRtc.shutdown();
+            room.localParticipant().registerRpcMethodSync("echo",
+                    data -> "echo:" + data.payload());
+            room.localParticipant().sendText("hello from Java", "chat")
+                    .get(5, TimeUnit.SECONDS);
+            System.out.println("Connected — press Enter to exit.");
+            System.in.read();
         }
     }
 
+    /**
+     * Realtime audio recipe with a continuous sample counter across ticks and
+     * a poll-first EOS drain loop. Mirrors the README Realtime Audio recipe.
+     */
     public static void realtimeAudio(
             String url, String publisherToken, String subscriberToken) throws Exception {
         int sampleRate = 48_000;
@@ -116,12 +98,13 @@ public final class ReadmeQuickstartExamples {
                     room.localParticipant().publishTrack(track).get(15, TimeUnit.SECONDS);
                     subscriberReady.get(15, TimeUnit.SECONDS);
 
-                    short[] pcm = new short[960];
-                    for (int i = 0; i < pcm.length; i++) {
-                        pcm[i] = (short) Math.round(0.3 * Short.MAX_VALUE
-                                * Math.sin(2.0 * Math.PI * 440.0 * i / sampleRate));
-                    }
+                    short[] pcm = new short[960]; // 20 ms @ 48 kHz mono
                     for (int tick = 0; tick < 100; tick++) {
+                        for (int i = 0; i < pcm.length; i++) {
+                            int sampleIndex = tick * pcm.length + i;
+                            pcm[i] = (short) Math.round(0.3 * Short.MAX_VALUE
+                                    * Math.sin(2.0 * Math.PI * 440.0 * sampleIndex / sampleRate));
+                        }
                         source.captureFrame(AudioFrame.fromPcm16(pcm, sampleRate, channels))
                                 .get(5, TimeUnit.SECONDS);
                     }
@@ -157,10 +140,16 @@ public final class ReadmeQuickstartExamples {
                     subscriberReady.complete(null);
                     List<AudioFrame> frames = new ArrayList<>();
                     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                    while (!stream.isEnded() && frames.size() < 100
-                            && System.nanoTime() < deadline) {
-                        stream.pollFrame(Duration.ofMillis(100))
-                                .ifPresent(event -> frames.add(event.frame()));
+                    while (frames.size() < 100 && System.nanoTime() < deadline) {
+                        Optional<AudioFrameEvent> event =
+                                stream.pollFrame(Duration.ofMillis(100));
+                        if (event.isPresent()) {
+                            frames.add(event.get().frame());
+                            continue;
+                        }
+                        if (stream.isEnded()) {
+                            break; // queue empty + terminal = fully drained
+                        }
                     }
                     if (frames.isEmpty()) {
                         throw new IllegalStateException("Timed out waiting for audio frames");
@@ -181,6 +170,10 @@ public final class ReadmeQuickstartExamples {
         CompletableFuture.allOf(audioPublisher, audioSubscriber).get(20, TimeUnit.SECONDS);
     }
 
+    /**
+     * Realtime video recipe with a poll-first EOS drain loop. Mirrors the
+     * README Realtime Video recipe.
+     */
     public static void realtimeVideo(
             String url, String publisherToken, String subscriberToken) throws Exception {
         int width = 320;
@@ -238,17 +231,19 @@ public final class ReadmeQuickstartExamples {
                     videoReady.complete(null);
                     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
                     int received = 0;
-                    while (!stream.isEnded() && received < 5
-                            && System.nanoTime() < deadline) {
+                    while (received < 5 && System.nanoTime() < deadline) {
                         Optional<VideoFrameEvent> event =
                                 stream.pollFrame(Duration.ofMillis(200));
                         if (event.isPresent()) {
                             VideoFrame converted = event.get().frame()
                                     .convert(VideoBufferType.BGRA, true);
                             System.out.println("Frame " + converted.width()
-                                    + "x" + converted.height() + " "
-                                    + converted.type());
+                                    + "x" + converted.height() + " " + converted.type());
                             received++;
+                            continue;
+                        }
+                        if (stream.isEnded()) {
+                            break; // queue empty + terminal = fully drained
                         }
                     }
                     if (received == 0) {
@@ -264,6 +259,7 @@ public final class ReadmeQuickstartExamples {
         CompletableFuture.allOf(videoPublisher, videoSubscriber).get(25, TimeUnit.SECONDS);
     }
 
+    /** Data packets recipe. Mirrors the README Data Packets snippet. */
     public static void dataPackets(Room room) throws Exception {
         room.onDataReceived(packet -> {
             System.out.println("Data on " + packet.topic() + ": "
@@ -280,6 +276,7 @@ public final class ReadmeQuickstartExamples {
                 .get(5, TimeUnit.SECONDS);
     }
 
+    /** Text and byte streams recipe. Mirrors the README Text &amp; Byte Streams snippet. */
     public static void textAndByteStreams(Room room) throws Exception {
         room.registerTextStreamHandler("chat", (reader, identity) ->
                 reader.readAll().thenAccept(text ->
@@ -306,6 +303,7 @@ public final class ReadmeQuickstartExamples {
         byteWriter.closeAsync().get(5, TimeUnit.SECONDS);
     }
 
+    /** Bidirectional RPC recipe. Mirrors the README Bidirectional RPC snippet. */
     public static void rpc(Room room) throws Exception {
         room.localParticipant().registerRpcMethodSync("echo",
                 data -> "echo:" + data.payload());
@@ -320,6 +318,7 @@ public final class ReadmeQuickstartExamples {
                 .get(10, TimeUnit.SECONDS);
     }
 
+    /** E2EE and RTC stats recipe. Mirrors the README E2EE &amp; RTC Stats snippet. */
     public static void e2eeAndStats(Room room, String url, String token) throws Exception {
         byte[] sharedKey = "0123456789abcdef0123456789abcdef"
                 .getBytes(StandardCharsets.US_ASCII);

@@ -11,7 +11,7 @@
   <packaging>pom</packaging>
 
   <name>livekit-java</name>
-  <description>Minimal, production-ready Java realtime SDK for LiveKit built directly on the official Rust FFI.</description>
+  <description>Minimal, community-maintained Java realtime SDK for LiveKit built directly on the official Rust FFI.</description>
   <url>https://github.com/kongweiguang/livekit-java</url>
 
   <licenses>
