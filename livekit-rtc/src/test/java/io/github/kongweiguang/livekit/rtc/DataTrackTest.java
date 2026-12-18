@@ -699,16 +699,46 @@ class DataTrackTest {
         assertThat(RoomInternals.stateAccess(room).resources().size()).isEqualTo(baseline);
 
         // A subsequent native data_track_unpublished event for the already
-        // cleaned sid must not emit a duplicate notification.
+        // cleaned sid must not emit a duplicate notification. Drain through
+        // the full pipeline (FfiEventDispatcher -> stateLane -> callbackLane)
+        // so the duplicate event is provably processed before asserting.
         fake.emitRoomEvent(ROOM_HANDLE, RoomEvent.newBuilder()
                 .setDataTrackUnpublished(DataTrackUnpublished.newBuilder()
                         .setSid("sid-disconnect-track")
                         .buildPartial())
                 .buildPartial());
-        CountDownLatch barrier = new CountDownLatch(1);
-        RoomInternals.stateMachine(room).executeOnLane(barrier::countDown);
-        assertThat(barrier.await(5, TimeUnit.SECONDS)).isTrue();
+        barrier();
         assertThat(unpublished).containsExactly("sid-disconnect-track");
+    }
+
+    /**
+     * Sends a sentinel RoomMetadataChanged event through the full pipeline
+     * (fake.emit -> FfiEventDispatcher control thread -> stateLane ->
+     * callbackLane) and waits for the listener callback. Unlike executeOnLane
+     * this also drains the FfiEventDispatcher ingress queue, so any prior
+     * fake.emit event is guaranteed to have been enqueued onto stateLane
+     * before the sentinel is processed.
+     */
+    private void barrier() throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        AutoCloseable registration = room.addListener(new RoomListener() {
+            @Override
+            public void onRoomMetadataChanged(Room r, String oldMetadata, String newMetadata) {
+                if ("barrier".equals(newMetadata)) {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            fake.emitRoomEvent(ROOM_HANDLE, RoomEvent.newBuilder()
+                    .setRoomMetadataChanged(RoomMetadataChanged.newBuilder()
+                            .setMetadata("barrier")
+                            .buildPartial())
+                    .buildPartial());
+            assertThat(latch.await(5, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            registration.close();
+        }
     }
 
     private static io.github.kongweiguang.livekit.rtc.internal.proto.DataTrackInfo protoInfo(

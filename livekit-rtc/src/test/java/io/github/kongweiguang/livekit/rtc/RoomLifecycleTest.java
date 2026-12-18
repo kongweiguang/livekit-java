@@ -462,18 +462,26 @@ class RoomLifecycleTest {
         assertThat(resourceClosed).isTrue();
         awaitCondition("room handle dropped", () -> fake.liveHandles.isEmpty());
 
-        // A duplicate disconnected event after teardown is ignored.
+        // A duplicate disconnected event after teardown is ignored. The room's
+        // FFI listener was unregistered during cleanupSession, so the duplicate
+        // is dropped at routeRoomEvent on the control thread. Emit a
+        // handle-carrying sentinel after it; the control thread's strict FIFO
+        // order guarantees the duplicate was processed before the sentinel's
+        // handle is dropped. (A RoomMetadataChanged barrier cannot be used
+        // here because the room listener is already unregistered.)
         fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
                 .setDisconnected(Disconnected.newBuilder()
                         .setReason(io.github.kongweiguang.livekit.rtc.internal.proto.DisconnectReason.ROOM_DELETED)
                         .buildPartial())
                 .buildPartial()));
-        // Drain the state lane: the duplicate event is processed (and dropped
-        // because the session is already cleaned up) before the barrier runs.
-        // Nothing new is enqueued on callbackLane, so the count stays at 1.
-        CountDownLatch laneDrained = new CountDownLatch(1);
-        room.stateMachine().executeOnLane(laneDrained::countDown);
-        assertThat(laneDrained.await(5, TimeUnit.SECONDS)).isTrue();
+        long sentinelHandle = nextAuxHandle();
+        fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
+                .setParticipantConnected(ParticipantConnected.newBuilder()
+                        .setInfo(ownedParticipant(sentinelHandle))
+                        .buildPartial())
+                .buildPartial()));
+        awaitCondition("sentinel handle dropped after duplicate disconnect",
+                () -> !fake.liveHandles.contains(sentinelHandle));
         assertThat(disconnectedCount).hasValue(1);
     }
 
@@ -819,7 +827,9 @@ class RoomLifecycleTest {
         assertThat(room.isConnected()).isFalse();
         assertThat(resourceClosed).isTrue();
         awaitCondition("room handle dropped after panic", () -> fake.liveHandles.isEmpty());
-        assertThat(sidFuture).isCompletedExceptionally();
+        assertThatThrownBy(() -> sidFuture.get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(LiveKitException.class);
         assertThat(disconnectedCount).hasValue(1);
         assertThat(runtime.state()).isEqualTo(RuntimeState.FAILED);
 

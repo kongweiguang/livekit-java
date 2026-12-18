@@ -1776,7 +1776,7 @@ class RoomParticipantsAndTracksTest {
                         List.of()))
                 .buildPartial()));
         LocalTrackPublication publication = publishFuture.get(5, TimeUnit.SECONDS);
-        flushLane();
+        barrier();
         assertThat(publication.sid()).isEqualTo("pub-2");
         assertThat(publication.track()).isSameAs(track);
         assertThat(track.sid()).isEqualTo("pub-2");
