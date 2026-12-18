@@ -468,7 +468,12 @@ class RoomLifecycleTest {
                         .setReason(io.github.kongweiguang.livekit.rtc.internal.proto.DisconnectReason.ROOM_DELETED)
                         .buildPartial())
                 .buildPartial()));
-        Thread.onSpinWait();
+        // Drain the state lane: the duplicate event is processed (and dropped
+        // because the session is already cleaned up) before the barrier runs.
+        // Nothing new is enqueued on callbackLane, so the count stays at 1.
+        CountDownLatch laneDrained = new CountDownLatch(1);
+        room.stateMachine().executeOnLane(laneDrained::countDown);
+        assertThat(laneDrained.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(disconnectedCount).hasValue(1);
     }
 
@@ -634,7 +639,11 @@ class RoomLifecycleTest {
         AtomicBoolean resourceClosed = new AtomicBoolean();
         room.stateMachine().resources().register(() -> resourceClosed.set(true));
         AtomicInteger disconnectedCount = new AtomicInteger();
-        room.onDisconnected(reason -> disconnectedCount.incrementAndGet());
+        CountDownLatch disconnectedLatch = new CountDownLatch(1);
+        room.onDisconnected(reason -> {
+            disconnectedCount.incrementAndGet();
+            disconnectedLatch.countDown();
+        });
 
         CompletableFuture<Void> firstDisconnect = room.disconnect();
         FfiRequest disconnectRequest = lastRequestOfCase(FfiRequest.MessageCase.DISCONNECT);
@@ -650,6 +659,9 @@ class RoomLifecycleTest {
         firstDisconnect.get(5, TimeUnit.SECONDS);
         secondDisconnect.get(5, TimeUnit.SECONDS);
 
+        // disconnect() completes off-lane while onDisconnected is delivered on the
+        // separate callbackLane. Wait for callback delivery before asserting.
+        assertThat(disconnectedLatch.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(room.connectionState()).isEqualTo(ConnectionState.DISCONNECTED);
         assertThat(room.isConnected()).isFalse();
         assertThat(resourceClosed).isTrue();
@@ -661,6 +673,11 @@ class RoomLifecycleTest {
         // close() after disconnect is idempotent and leaves the runtime alive.
         room.close();
         room.close();
+        // Drain the state lane so any pending cleanup tasks complete. The callback
+        // lane receives no new work: disconnectedNotified suppresses redelivery.
+        CountDownLatch laneDrained = new CountDownLatch(1);
+        room.stateMachine().executeOnLane(laneDrained::countDown);
+        assertThat(laneDrained.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(fake.disposeCalls).isZero();
         assertThat(runtime.state()).isEqualTo(RuntimeState.RUNNING);
         assertThat(disconnectedCount).hasValue(1);
