@@ -75,6 +75,7 @@ import io.github.kongweiguang.livekit.rtc.e2ee.E2EEManager;
 import io.github.kongweiguang.livekit.rtc.e2ee.E2EEOptions;
 import io.github.kongweiguang.livekit.rtc.e2ee.KeyProvider;
 import io.github.kongweiguang.livekit.rtc.participant.LocalParticipant;
+import io.github.kongweiguang.livekit.rtc.participant.RemoteParticipant;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.FfiRuntime;
 import io.github.kongweiguang.livekit.rtc.internal.runtime.RuntimeState;
 import java.time.Duration;
@@ -269,12 +270,15 @@ class RoomLifecycleTest {
         assertThat(room.departureTimeout()).isEqualTo(Duration.ofSeconds(60));
         assertThat(room.emptyTimeout()).isEqualTo(Duration.ofSeconds(30));
 
-        awaitCondition("initial participant and publication handles adopted",
-                () -> fake.liveHandles.containsAll(java.util.List.of(
-                        ROOM_HANDLE_A,
-                        LOCAL_PARTICIPANT_HANDLE,
-                        REMOTE_PARTICIPANT_HANDLE,
-                        REMOTE_PUBLICATION_HANDLE)));
+        awaitCondition("initial participant and publication handles adopted", () -> {
+            RemoteParticipant participant = room.remoteParticipants().get(
+                    "identity-" + REMOTE_PARTICIPANT_HANDLE);
+            return participant != null
+                    && participant.trackPublications().containsKey(
+                            "pub-sid-" + REMOTE_PUBLICATION_HANDLE)
+                    && room.localParticipant().identity().equals(
+                            "identity-" + LOCAL_PARTICIPANT_HANDLE);
+        });
 
         // A TrackPublished event for an unknown participant is rejected by the
         // domain sink and its owned publication handle is dropped.
@@ -1100,14 +1104,15 @@ class RoomLifecycleTest {
 
         // Built-in domain still owns normal participant/track events.
         long participantHandle = 5006L;
+        OwnedParticipant participant = ownedParticipant(participantHandle);
         fake.trackHandle(participantHandle);
         fake.emit(roomEvent(ROOM_HANDLE_A, RoomEvent.newBuilder()
                 .setParticipantConnected(ParticipantConnected.newBuilder()
-                        .setInfo(ownedParticipant(participantHandle))
+                        .setInfo(participant)
                         .buildPartial())
                 .buildPartial()));
-        awaitCondition("domain adopted participant handle",
-                () -> fake.liveHandles.contains(participantHandle));
+        awaitCondition("domain adopted participant",
+                () -> room.remoteParticipants().containsKey(participant.getInfo().getIdentity()));
         assertThat(owned).hasSize(1);
 
         room.close();
